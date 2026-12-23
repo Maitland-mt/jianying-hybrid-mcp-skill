@@ -1,0 +1,9 @@
+{
+  "name": "capcut-skill",
+  "version": "0.1.0",
+  "private": true,
+  "description": "剪映官方 MCP Skill 重构项目（单仓环境）",
+  "dependencies": {
+    "@capcut/jianying-mcp": "0.8.118"
+  }
+}

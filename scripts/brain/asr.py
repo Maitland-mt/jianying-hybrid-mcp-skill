@@ -1,0 +1,1149 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""本地离线语音转写模块（faster-whisper，0 积分）。
+
+实现要点：
+- 音频解码统一走独立版 ffmpeg（_common.find_ffmpeg + run_binary），内存管道输出
+  16k 单声道 s16le，转 float32 numpy 数组，不落临时文件、不拷贝视频；
+- 可选 opencc 繁转简，缺失时优雅降级保留原文；
+- 清洗常见中文口水词（呃/嗯/啊/那个/就是说等），每段同时保留 raw_text 与 text；
+- 超长段按标点切分（默认 max_dur=6.0 秒），时间按字数比例分配；
+- 缓存 JSON 严格校验 range/model/language/simplified/clean_fillers/
+  source_mtime/source_size，命中直接复用 segments，不重跑推理；
+- faster-whisper 固定 cpu + int8，默认 HF_ENDPOINT=https://hf-mirror.com，
+  支持注入 model_loader 以便离线单元测试；
+- CLI 支持 --model/--lang/--start/--end/--no-vad/--traditional/--keep-fillers/
+  --word-timestamps/--json/--plain/--force/--warmup。
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import inspect
+import json
+import math
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Callable, Optional, Sequence, Union
+
+try:  # 包内导入
+    from . import _common
+except ImportError:  # 直接脚本运行
+    import _common  # type: ignore
+
+PathLike = Union[str, Path]
+Segment = dict[str, Any]
+
+DEFAULT_SR = 16000
+DEFAULT_MODEL = "base"
+DEFAULT_LANGUAGE = "zh"
+DEFAULT_HF_ENDPOINT = "https://hf-mirror.com"
+CACHE_VERSION = 1
+DEFAULT_MAX_SEGMENT_DUR = 6.0
+CACHE_DIR_ENV = "CAPCUT_ASR_CACHE_DIR"
+DEFAULT_CACHE_DIRNAME = ".capcut-skill"
+DEFAULT_CACHE_SUBDIR = "asr_cache"
+
+
+# ---------------------------------------------------------------- 音频解码
+
+
+def decode_pcm(
+    path: PathLike,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    sr: int = DEFAULT_SR,
+) -> Any:
+    """用独立版 ffmpeg 把音视频解码为 16k 单声道 float32 numpy 数组。
+
+    全程内存管道，原生兼容 Windows 中文路径，不经过 shell，不产生临时文件。
+    """
+    source = Path(path).expanduser()
+    if not source.exists():
+        raise _common.BrainError(f"音频/视频文件不存在：{source}")
+
+    if start is not None:
+        start = float(start)
+        if start < 0:
+            raise _common.BrainError(f"start 不能为负数：{start}")
+    if end is not None:
+        end = float(end)
+        if end <= 0:
+            raise _common.BrainError(f"end 必须大于 0：{end}")
+    if start is not None and end is not None and end <= start:
+        raise _common.BrainError(f"end（{end}）必须大于 start（{start}）")
+
+    ffmpeg = _common.find_ffmpeg()
+    cmd: list[str] = [
+        ffmpeg,
+        "-hide_banner",
+        "-nostdin",
+        "-loglevel",
+        "error",
+    ]
+    if start is not None and start > 0:
+        cmd.extend(["-ss", f"{start:.3f}"])
+    cmd.extend(["-i", str(source)])
+    if end is not None:
+        duration = end - (start or 0.0)
+        if duration > 0:
+            cmd.extend(["-t", f"{duration:.3f}"])
+    cmd.extend(
+        [
+            "-vn",
+            "-ac",
+            "1",
+            "-ar",
+            str(int(sr)),
+            "-f",
+            "s16le",
+            "-acodec",
+            "pcm_s16le",
+            "pipe:1",
+        ]
+    )
+
+    result = _common.run_binary(cmd)
+    if result.returncode != 0:
+        stderr_text = _common.decode_utf8(result.stderr).strip()
+        raise _common.CommandError(
+            f"ffmpeg 解码音频失败（返回码 {result.returncode}）：{stderr_text[:500]}",
+            command=cmd,
+            returncode=result.returncode,
+            stderr=stderr_text,
+        )
+
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - 环境缺依赖时给出大白话提示
+        raise _common.BrainError(
+            "缺少 numpy，无法转换音频数组；请先执行：pip install numpy"
+        ) from exc
+
+    pcm_bytes = result.stdout or b""
+    if len(pcm_bytes) % 2:
+        pcm_bytes = pcm_bytes[:-1]
+    if not pcm_bytes:
+        return np.zeros((0,), dtype=np.float32)
+    pcm = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
+    return pcm.astype(np.float32, copy=False)
+
+
+# ---------------------------------------------------------------- 繁转简
+
+
+_OPENCC_UNSET = object()
+_OPENCC_CONVERTER: Any = _OPENCC_UNSET
+
+
+def _get_opencc() -> Any:
+    """惰性加载 opencc t2s 转换器；未安装或加载失败返回 None。"""
+    global _OPENCC_CONVERTER
+    if _OPENCC_CONVERTER is not _OPENCC_UNSET:
+        return _OPENCC_CONVERTER
+    try:
+        from opencc import OpenCC  # type: ignore
+
+        _OPENCC_CONVERTER = OpenCC("t2s")
+    except Exception:
+        _OPENCC_CONVERTER = None
+    return _OPENCC_CONVERTER
+
+
+def _simplify(text: str) -> str:
+    """可选 opencc 繁体转简体；缺少 opencc 时原样返回。"""
+    if not text:
+        return text
+    converter = _get_opencc()
+    if converter is None:
+        return text
+    try:
+        return converter.convert(text)
+    except Exception:
+        return text
+
+
+# ---------------------------------------------------------------- 口水词清洗
+
+
+_PUNCT_CHARS = "，。！？、；：,.!?;:…—"
+_PUNCT_CLASS = r"[，。！？、；：,.!?;:…—]"
+_START_BOUNDARY = r"(?<![^\s，。！？、；：,.!?;:…—])"
+
+# 「呃/嗯/唔」几乎只作语气停顿，可直接全局清理
+_ANYWHERE_FILLER_RE = re.compile(r"[呃嗯唔]+")
+# 独立语气词：前后必须都是边界（行首/空白/标点/行尾），避免误伤「好啊」「名额」
+_BOUNDED_INTERJECTION_RE = re.compile(
+    _START_BOUNDARY + r"[啊额哦噢唉哎]+(?=\s|" + _PUNCT_CLASS + r"|$)"
+)
+# 句首/标点后的口头禅
+_CLAUSE_FILLER_RE = re.compile(_START_BOUNDARY + r"(?:就是说|怎么说呢|然后呢)")
+# 「那个/这个」仅在后面紧跟标点或结尾时视作填充词，保留「那个人」这类实指
+_DEMONSTRATIVE_FILLER_RE = re.compile(
+    _START_BOUNDARY + r"(?:那个|这个)(?=\s*" + _PUNCT_CLASS + r"|$)"
+)
+
+
+def clean_filler_words(text: str) -> str:
+    """清洗常见中文口水词并整理标点空白。"""
+    if not text:
+        return ""
+
+    cleaned = str(text)
+    cleaned = _ANYWHERE_FILLER_RE.sub("", cleaned)
+    cleaned = _BOUNDED_INTERJECTION_RE.sub("", cleaned)
+    cleaned = _CLAUSE_FILLER_RE.sub("", cleaned)
+    cleaned = _DEMONSTRATIVE_FILLER_RE.sub("", cleaned)
+
+    # 规整空白
+    cleaned = re.sub(r"[ \t\u3000]+", " ", cleaned)
+    cleaned = re.sub(r"\s+(" + _PUNCT_CLASS + r")", r"\1", cleaned)
+    cleaned = re.sub(r"(" + _PUNCT_CLASS + r")\s+", r"\1", cleaned)
+
+    # 合并重复标点（含删除填充词后出现的「，，」）
+    cleaned = re.sub(r"[，,、]{2,}", "，", cleaned)
+    cleaned = re.sub(r"[。．.]{2,}", "。", cleaned)
+    cleaned = re.sub(r"[！!]{2,}", "！", cleaned)
+    cleaned = re.sub(r"[？?]{2,}", "？", cleaned)
+    cleaned = re.sub(r"[；;]{2,}", "；", cleaned)
+    cleaned = re.sub(r"[：:]{2,}", "：", cleaned)
+    cleaned = re.sub(r"[，、；：,;:]+(?=[。！？.!?])", "", cleaned)
+
+    # 去掉句首多余分隔标点
+    cleaned = re.sub(r"^[，。、；：,.;:。\s]+", "", cleaned)
+    cleaned = cleaned.strip()
+    return cleaned
+
+
+# ---------------------------------------------------------------- 长段切分
+
+
+_SENTENCE_PIECE_RE = re.compile(r"[^，。！？；、,.!?;…]+[，。！？；、,.!?;…]*|[，。！？；、,.!?;…]+")
+_SPLIT_PUNCT = "，。！？；、,.!?;…"
+
+
+def _split_text_by_chars(text: str, max_chars: int) -> list[str]:
+    """按字数上限切分文本，优先在窗口后半段的标点处下刀。"""
+    max_chars = max(1, int(max_chars))
+    pieces: list[str] = []
+    remaining = text.strip()
+    while len(remaining) > max_chars:
+        cut = max_chars
+        window = remaining[:max_chars]
+        best = -1
+        for ch in _SPLIT_PUNCT:
+            best = max(best, window.rfind(ch))
+        if best >= max_chars // 2:
+            cut = best + 1
+        piece = remaining[:cut].strip()
+        if piece:
+            pieces.append(piece)
+        remaining = remaining[cut:].strip()
+    if remaining:
+        pieces.append(remaining)
+    return pieces
+
+
+def _join_text_pieces(left: str, right: str) -> str:
+    if not left:
+        return right
+    if not right:
+        return left
+    if left[-1].isascii() and left[-1].isalnum() and right[0].isascii() and right[0].isalnum():
+        return left + " " + right
+    return left + right
+
+
+def _split_long(
+    start: float,
+    end: float,
+    text: str,
+    max_dur: float = DEFAULT_MAX_SEGMENT_DUR,
+) -> list[Segment]:
+    """按标点把超过 max_dur 的长段切短，时间按字数比例分配。"""
+    start_f = float(start)
+    end_f = float(end)
+    content = (text or "").strip()
+    duration = max(0.0, end_f - start_f)
+
+    if not content or duration <= float(max_dur) or max_dur <= 0:
+        return [
+            {
+                "start": round(start_f, 3),
+                "end": round(end_f, 3),
+                "text": content,
+            }
+        ]
+
+    parts = [p.strip() for p in _SENTENCE_PIECE_RE.findall(content) if p.strip()]
+    if not parts:
+        parts = [content]
+    total_chars = sum(len(p) for p in parts) or 1
+    target_chars = max(1, int(total_chars * float(max_dur) / duration))
+
+    chunks: list[str] = []
+    for part in parts:
+        if len(part) > target_chars:
+            chunks.extend(_split_text_by_chars(part, target_chars))
+        else:
+            chunks.append(part)
+    if not chunks:
+        chunks = [content]
+
+    merged: list[str] = []
+    for chunk in chunks:
+        if merged and len(merged[-1]) + len(chunk) <= target_chars:
+            merged[-1] = _join_text_pieces(merged[-1], chunk)
+        else:
+            merged.append(chunk)
+
+    if len(merged) == 1 and duration > float(max_dur):
+        half = max(1, len(merged[0]) // 2)
+        split_again = _split_text_by_chars(merged[0], half)
+        if len(split_again) > 1:
+            merged = split_again
+
+    total = sum(len(p) for p in merged) or 1
+    cursor = 0
+    segments: list[Segment] = []
+    last_index = len(merged) - 1
+    for idx, piece in enumerate(merged):
+        seg_start = start_f + duration * cursor / total
+        cursor += len(piece)
+        seg_end = start_f + duration * cursor / total
+        if idx == last_index:
+            seg_end = end_f
+        if seg_end <= seg_start:
+            seg_end = min(end_f, seg_start + 0.001)
+        segments.append(
+            {
+                "start": round(seg_start, 3),
+                "end": round(seg_end, 3),
+                "text": piece,
+            }
+        )
+    return segments
+
+
+# ---------------------------------------------------------------- 缓存读写
+
+
+def _norm_language(language: Optional[str]) -> Optional[str]:
+    if language is None:
+        return None
+    value = str(language).strip()
+    if not value or value.lower() in {"auto", "none"}:
+        return None
+    return value.lower()
+
+
+def _norm_time(value: Optional[float]) -> Optional[float]:
+    if value is None:
+        return None
+    return round(float(value), 3)
+
+
+def _norm_source(source: PathLike) -> str:
+    try:
+        resolved = Path(source).expanduser().resolve()
+    except OSError:
+        resolved = Path(source).expanduser().absolute()
+    return os.path.normcase(str(resolved))
+
+
+def _cache_dir(cache_dir: Optional[PathLike] = None) -> Path:
+    if cache_dir is not None:
+        return Path(cache_dir).expanduser()
+    env_dir = os.environ.get(CACHE_DIR_ENV)
+    if env_dir:
+        return Path(env_dir).expanduser()
+    return Path.home() / DEFAULT_CACHE_DIRNAME / DEFAULT_CACHE_SUBDIR
+
+
+def cache_path_for(
+    source: PathLike,
+    *,
+    model: str = DEFAULT_MODEL,
+    language: Optional[str] = DEFAULT_LANGUAGE,
+    simplified: bool = False,
+    clean_fillers: bool = True,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    cache_dir: Optional[PathLike] = None,
+    word_timestamps: bool = False,
+) -> Path:
+    """根据源文件与全部转写参数生成稳定的缓存 JSON 路径。"""
+    payload = {
+        "version": CACHE_VERSION,
+        "source": _norm_source(source),
+        "model": str(model),
+        "language": _norm_language(language),
+        "simplified": bool(simplified),
+        "clean_fillers": bool(clean_fillers),
+        "start": _norm_time(start),
+        "end": _norm_time(end),
+    }
+    if word_timestamps:
+        payload["word_timestamps"] = True
+    serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.sha1(serialized.encode("utf-8")).hexdigest()[:20]
+    safe_model = re.sub(r"[^0-9A-Za-z_-]+", "_", str(model)) or "model"
+    return _cache_dir(cache_dir) / f"asr_{safe_model}_{digest}.json"
+
+
+def read_cache(
+    cache_path: PathLike,
+    source: PathLike,
+    *,
+    model: str = DEFAULT_MODEL,
+    language: Optional[str] = DEFAULT_LANGUAGE,
+    simplified: bool = False,
+    clean_fillers: bool = True,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    word_timestamps: bool = False,
+) -> Optional[list[Segment]]:
+    """读取缓存并严格校验一致性；全部通过返回 segments，否则返回 None。"""
+    path = Path(cache_path)
+    if not path.is_file():
+        return None
+    try:
+        data = _common.read_json(path)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    if data.get("version") != CACHE_VERSION:
+        return None
+
+    try:
+        source_path = Path(source).expanduser()
+        stat = source_path.stat()
+    except OSError:
+        return None
+
+    try:
+        cached_source = data.get("source")
+        if cached_source is not None and _norm_source(cached_source) != _norm_source(source):
+            return None
+
+        cached_mtime = data.get("source_mtime")
+        if isinstance(cached_mtime, bool) or not isinstance(cached_mtime, (int, float)):
+            return None
+        if not math.isclose(
+            float(cached_mtime), float(stat.st_mtime), rel_tol=0.0, abs_tol=1e-6
+        ):
+            return None
+
+        cached_size = data.get("source_size")
+        if isinstance(cached_size, bool) or not isinstance(cached_size, (int, float)):
+            return None
+        if int(cached_size) != int(stat.st_size):
+            return None
+
+        if data.get("model") != str(model):
+            return None
+        if _norm_language(data.get("language")) != _norm_language(language):
+            return None
+        if not isinstance(data.get("simplified"), bool) or data["simplified"] is not bool(simplified):
+            return None
+        if not isinstance(data.get("clean_fillers"), bool) or data["clean_fillers"] is not bool(clean_fillers):
+            return None
+        stored_word_ts = data.get("word_timestamps", False)
+        if not isinstance(stored_word_ts, bool) or stored_word_ts is not bool(word_timestamps):
+            return None
+
+        stored_start = data.get("start")
+        stored_end = data.get("end")
+        stored_range = data.get("range")
+        if isinstance(stored_range, dict):
+            if "start" in stored_range:
+                stored_start = stored_range.get("start")
+            if "end" in stored_range:
+                stored_end = stored_range.get("end")
+        if _norm_time(stored_start) != _norm_time(start):
+            return None
+        if _norm_time(stored_end) != _norm_time(end):
+            return None
+
+        raw_segments = data.get("segments")
+        if not isinstance(raw_segments, list):
+            return None
+
+        segments: list[Segment] = []
+        for item in raw_segments:
+            if not isinstance(item, dict):
+                return None
+            try:
+                seg_start = float(item["start"])
+                seg_end = float(item["end"])
+            except (KeyError, TypeError, ValueError):
+                return None
+            if not (math.isfinite(seg_start) and math.isfinite(seg_end)):
+                return None
+            if seg_end < seg_start - 1e-6:
+                return None
+            text = item.get("text")
+            raw_text = item.get("raw_text", text)
+            if not isinstance(text, str) or not isinstance(raw_text, str):
+                return None
+            norm_start = _norm_time(start)
+            norm_end = _norm_time(end)
+            if norm_start is not None and seg_start < norm_start - 0.05:
+                return None
+            if norm_end is not None and seg_end > norm_end + 0.05:
+                return None
+            segment: Segment = {
+                "start": seg_start,
+                "end": seg_end,
+                "raw_text": raw_text,
+                "text": text,
+            }
+            if word_timestamps:
+                raw_words = item.get("words")
+                if not isinstance(raw_words, list):
+                    return None
+                words: list[Segment] = []
+                for raw_word in raw_words:
+                    if not isinstance(raw_word, dict):
+                        return None
+                    word_text = raw_word.get("word")
+                    if not isinstance(word_text, str):
+                        return None
+                    try:
+                        word_start = float(raw_word["start_sec"])
+                        word_end = float(raw_word["end_sec"])
+                    except (KeyError, TypeError, ValueError):
+                        return None
+                    if not (math.isfinite(word_start) and math.isfinite(word_end)):
+                        return None
+                    if word_end < word_start - 1e-6:
+                        return None
+                    words.append(
+                        {
+                            "word": word_text,
+                            "start_sec": word_start,
+                            "end_sec": word_end,
+                        }
+                    )
+                segment["words"] = words
+            segments.append(segment)
+        return segments
+    except Exception:
+        return None
+
+
+def _normalize_cache_words(raw_words: Any) -> list[Segment]:
+    """把词级时间戳规整为缓存可写入的 {word, start_sec, end_sec} 列表。"""
+    words: list[Segment] = []
+    if not isinstance(raw_words, (list, tuple)):
+        return words
+    for raw_word in raw_words:
+        if not isinstance(raw_word, dict):
+            continue
+        word_text = raw_word.get("word")
+        if not isinstance(word_text, str) or not word_text:
+            continue
+        try:
+            word_start = round(float(raw_word.get("start_sec", 0.0)), 3)
+            word_end = round(float(raw_word.get("end_sec", 0.0)), 3)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(word_start) and math.isfinite(word_end)):
+            continue
+        if word_end < word_start:
+            word_end = word_start
+        words.append(
+            {
+                "word": word_text,
+                "start_sec": word_start,
+                "end_sec": word_end,
+            }
+        )
+    return words
+
+
+def write_cache(
+    cache_path: PathLike,
+    source: PathLike,
+    segments: Sequence[Segment],
+    *,
+    model: str = DEFAULT_MODEL,
+    language: Optional[str] = DEFAULT_LANGUAGE,
+    simplified: bool = False,
+    clean_fillers: bool = True,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    extra: Optional[dict[str, Any]] = None,
+    word_timestamps: bool = False,
+) -> Path:
+    """写出转写缓存 JSON（UTF-8 无 BOM、LF），包含完整校验元数据。"""
+    source_path = Path(source).expanduser()
+    stat = source_path.stat()
+    norm_start = _norm_time(start)
+    norm_end = _norm_time(end)
+    normalized_segments: list[Segment] = []
+    for seg in segments:
+        item: Segment = {
+            "start": round(float(seg["start"]), 3),
+            "end": round(float(seg["end"]), 3),
+            "raw_text": str(seg.get("raw_text", seg.get("text", ""))),
+            "text": str(seg.get("text", "")),
+        }
+        if word_timestamps:
+            item["words"] = _normalize_cache_words(seg.get("words"))
+        normalized_segments.append(item)
+    payload: dict[str, Any] = {
+        "version": CACHE_VERSION,
+        "source": _norm_source(source_path),
+        "source_path": str(source_path.resolve()),
+        "source_mtime": float(stat.st_mtime),
+        "source_size": int(stat.st_size),
+        "range": {"start": norm_start, "end": norm_end},
+        "start": norm_start,
+        "end": norm_end,
+        "model": str(model),
+        "language": _norm_language(language),
+        "simplified": bool(simplified),
+        "clean_fillers": bool(clean_fillers),
+        "segments": normalized_segments,
+    }
+    if word_timestamps:
+        payload["word_timestamps"] = True
+    if extra:
+        payload["extra"] = extra
+    return _common.write_json(cache_path, payload)
+
+
+# ---------------------------------------------------------------- 模型加载与推理
+
+
+def _ensure_hf_endpoint() -> None:
+    os.environ.setdefault("HF_ENDPOINT", DEFAULT_HF_ENDPOINT)
+
+
+def _default_model_loader(
+    model_name: str,
+    *,
+    device: str = "cpu",
+    compute_type: str = "int8",
+) -> Any:
+    _ensure_hf_endpoint()
+    try:
+        from faster_whisper import WhisperModel  # type: ignore
+    except ImportError as exc:
+        raise _common.BrainError(
+            "未安装 faster-whisper，请先执行：pip install faster-whisper"
+        ) from exc
+    try:
+        return WhisperModel(
+            model_name,
+            device=device,
+            compute_type=compute_type,
+            local_files_only=True,
+        )
+    except Exception:
+        return WhisperModel(model_name, device=device, compute_type=compute_type)
+
+
+def _loader_accepts_kwargs(loader: Callable[..., Any]) -> bool:
+    try:
+        signature = inspect.signature(loader)
+    except (TypeError, ValueError):
+        return True
+    for param in signature.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == "device":
+            return True
+    return False
+
+
+def _load_model(model_loader: Optional[Callable[..., Any]], model_name: str) -> Any:
+    loader = model_loader or _default_model_loader
+    if _loader_accepts_kwargs(loader):
+        try:
+            return loader(model_name, device="cpu", compute_type="int8")
+        except TypeError:
+            pass
+    return loader(model_name)
+
+
+def _call_model_transcribe(
+    model_obj: Any,
+    audio: Any,
+    language: Optional[str],
+    use_vad: bool,
+    *,
+    word_timestamps: bool = False,
+) -> Any:
+    base_choices: list[dict[str, Any]] = [
+        {"language": language, "vad_filter": bool(use_vad)},
+        {"language": language},
+        {},
+    ]
+    if word_timestamps:
+        kwargs_choices = [
+            {
+                "language": language,
+                "vad_filter": bool(use_vad),
+                "word_timestamps": True,
+            },
+            {"language": language, "word_timestamps": True},
+        ] + base_choices
+    else:
+        kwargs_choices = base_choices
+    last_error: Optional[TypeError] = None
+    for kwargs in kwargs_choices:
+        try:
+            return model_obj.transcribe(audio, **kwargs)
+        except TypeError as exc:
+            last_error = exc
+    raise last_error if last_error is not None else RuntimeError("模型转写调用失败")
+
+
+def _unwrap_transcribe_result(result: Any) -> tuple[Any, Any]:
+    if isinstance(result, (tuple, list)) and len(result) == 2:
+        return result[0], result[1]
+    if hasattr(result, "segments"):
+        return getattr(result, "segments"), result
+    return result, None
+
+
+def _segment_field(segment: Any, name: str, default: Any = None) -> Any:
+    if isinstance(segment, dict):
+        return segment.get(name, default)
+    return getattr(segment, name, default)
+
+
+def _consume_segments(segments: Any) -> list[Any]:
+    if segments is None:
+        return []
+    return list(segments)
+
+
+def _extract_words(
+    segment: Any,
+    offset: float,
+    end: Optional[float] = None,
+) -> list[Segment]:
+    """从原始分片提取词级时间戳，兼容 dict 与 faster-whisper Word 对象。"""
+    raw_words = _segment_field(segment, "words", None)
+    if raw_words is None:
+        return []
+    try:
+        items = list(raw_words)
+    except TypeError:
+        return []
+
+    words: list[Segment] = []
+    for item in items:
+        raw_word = _segment_field(item, "word", None)
+        if raw_word is None:
+            raw_word = _segment_field(item, "text", None)
+        if raw_word is None:
+            continue
+        if not isinstance(raw_word, str):
+            raw_word = str(raw_word)
+        word_text = raw_word.strip()
+        if not word_text:
+            continue
+        try:
+            rel_start = float(_segment_field(item, "start", None))
+            rel_end = float(_segment_field(item, "end", None))
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(rel_start) and math.isfinite(rel_end)):
+            continue
+
+        word_start = offset + rel_start
+        word_end = offset + rel_end
+        if end is not None:
+            limit = float(end)
+            if word_start >= limit - 1e-6:
+                continue
+            word_end = min(word_end, limit)
+        word_start = round(word_start, 3)
+        word_end = round(word_end, 3)
+        if word_end < word_start:
+            word_end = word_start
+        words.append(
+            {
+                "word": word_text,
+                "start_sec": word_start,
+                "end_sec": word_end,
+            }
+        )
+    return words
+
+
+def _distribute_words(
+    parts: Sequence[Segment],
+    words: Sequence[Segment],
+) -> list[list[Segment]]:
+    """按词中点时间把词归入 _split_long 切出的分片，越界夹到首/尾分片。"""
+    buckets: list[list[Segment]] = [[] for _ in parts]
+    if not parts:
+        return buckets
+    last_index = len(parts) - 1
+    for word in words:
+        midpoint = (float(word["start_sec"]) + float(word["end_sec"])) / 2.0
+        target = last_index
+        for idx, part in enumerate(parts):
+            if midpoint < float(part["end"]):
+                target = idx
+                break
+        buckets[target].append(dict(word))
+    return buckets
+
+
+def _warmup_model(model_obj: Any, language: Optional[str]) -> None:
+    try:
+        import numpy as np
+
+        silence = np.zeros((DEFAULT_SR // 2,), dtype=np.float32)
+    except Exception:
+        return
+    try:
+        result = _call_model_transcribe(model_obj, silence, language, False)
+        raw_segments, _ = _unwrap_transcribe_result(result)
+        _consume_segments(raw_segments)
+    except Exception:
+        # 预热只用于触发模型首次加载/编译，失败不影响正式转写
+        pass
+
+
+def warmup_model(
+    model: str = DEFAULT_MODEL,
+    *,
+    model_loader: Optional[Callable[..., Any]] = None,
+) -> dict[str, Any]:
+    """单独预热模型（加载权重并跑 0.5 秒静音），不接触源文件与缓存。"""
+    _ensure_hf_endpoint()
+    model_obj = _load_model(model_loader, model)
+    _warmup_model(model_obj, DEFAULT_LANGUAGE)
+    return {
+        "model": model,
+        "device": "cpu",
+        "compute_type": "int8",
+        "warmup": True,
+    }
+
+
+def _build_result(
+    source: PathLike,
+    *,
+    model: str,
+    language: Optional[str],
+    start: Optional[float],
+    end: Optional[float],
+    simplified: bool,
+    clean_fillers: bool,
+    use_vad: bool,
+    cached: bool,
+    segments: list[Segment],
+    word_timestamps: bool = False,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "source": str(Path(source).expanduser()),
+        "model": str(model),
+        "language": _norm_language(language),
+        "start": _norm_time(start),
+        "end": _norm_time(end),
+        "simplified": bool(simplified),
+        "clean_fillers": bool(clean_fillers),
+        "vad": bool(use_vad),
+        "cached": bool(cached),
+        "segments": segments,
+    }
+    if word_timestamps:
+        result["word_timestamps"] = True
+        result["segments"] = [
+            dict(seg, words=list(seg.get("words") or [])) for seg in segments
+        ]
+    return result
+
+
+def transcribe(
+    source: PathLike,
+    *,
+    model: str = DEFAULT_MODEL,
+    language: Optional[str] = DEFAULT_LANGUAGE,
+    start: Optional[float] = None,
+    end: Optional[float] = None,
+    use_vad: bool = True,
+    simplified: bool = True,
+    clean_fillers: bool = True,
+    force: bool = False,
+    warmup: bool = False,
+    cache_dir: Optional[PathLike] = None,
+    model_loader: Optional[Callable[..., Any]] = None,
+    word_timestamps: bool = False,
+) -> dict[str, Any]:
+    """本地离线转写主入口：缓存命中直接复用，未命中才解码 + 推理并回写缓存。"""
+    _ensure_hf_endpoint()
+
+    source_path = Path(source).expanduser()
+    if not source_path.exists():
+        raise _common.BrainError(f"音频/视频文件不存在：{source_path}")
+
+    if start is not None:
+        start = float(start)
+        if start < 0:
+            raise _common.BrainError(f"start 不能为负数：{start}")
+    if end is not None:
+        end = float(end)
+        if end <= 0:
+            raise _common.BrainError(f"end 必须大于 0：{end}")
+    if start is not None and end is not None and end <= start:
+        raise _common.BrainError(f"end（{end}）必须大于 start（{start}）")
+
+    lang = _norm_language(language)
+    sim = bool(simplified)
+    clean = bool(clean_fillers)
+    use_vad = bool(use_vad)
+    word_ts = bool(word_timestamps)
+
+    cache_file = cache_path_for(
+        source_path,
+        model=model,
+        language=lang,
+        simplified=sim,
+        clean_fillers=clean,
+        start=start,
+        end=end,
+        cache_dir=cache_dir,
+        word_timestamps=word_ts,
+    )
+
+    if not force:
+        cached_segments = read_cache(
+            cache_file,
+            source_path,
+            model=model,
+            language=lang,
+            simplified=sim,
+            clean_fillers=clean,
+            start=start,
+            end=end,
+            word_timestamps=word_ts,
+        )
+        if cached_segments is not None:
+            return _build_result(
+                source_path,
+                model=model,
+                language=lang,
+                start=start,
+                end=end,
+                simplified=sim,
+                clean_fillers=clean,
+                use_vad=use_vad,
+                cached=True,
+                segments=cached_segments,
+                word_timestamps=word_ts,
+            )
+
+    audio = decode_pcm(source_path, start=start, end=end, sr=DEFAULT_SR)
+    try:
+        audio_len = int(len(audio))
+    except TypeError:
+        audio_len = 0
+    if audio_len <= 0:
+        raise _common.BrainError(f"未从文件中解码到有效音频：{source_path}")
+
+    model_obj = _load_model(model_loader, model)
+    if warmup:
+        _warmup_model(model_obj, lang)
+
+    result = _call_model_transcribe(
+        model_obj, audio, lang, use_vad, word_timestamps=word_ts
+    )
+    raw_segments, _info = _unwrap_transcribe_result(result)
+    raw_segments = _consume_segments(raw_segments)
+
+    offset = start if start is not None else 0.0
+    processed: list[Segment] = []
+    for seg in raw_segments:
+        raw_text = str(_segment_field(seg, "text", "") or "").strip()
+        if not raw_text:
+            continue
+        try:
+            rel_start = float(_segment_field(seg, "start", 0.0) or 0.0)
+            rel_end = float(_segment_field(seg, "end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        seg_start = offset + rel_start
+        seg_end = offset + rel_end
+        if end is not None:
+            if seg_start >= end - 1e-6:
+                continue
+            seg_end = min(seg_end, end)
+        if seg_end <= seg_start:
+            seg_end = seg_start + 0.001
+
+        text = _simplify(raw_text) if sim else raw_text
+        if clean:
+            text = clean_filler_words(text)
+
+        words = _extract_words(seg, offset, end) if word_ts else []
+        parts = _split_long(seg_start, seg_end, text, DEFAULT_MAX_SEGMENT_DUR)
+        if word_ts:
+            word_buckets = _distribute_words(parts, words)
+            for part, part_words in zip(parts, word_buckets):
+                processed.append(
+                    {
+                        "start": part["start"],
+                        "end": part["end"],
+                        "raw_text": raw_text,
+                        "text": part["text"],
+                        "words": part_words,
+                    }
+                )
+        else:
+            for part in parts:
+                processed.append(
+                    {
+                        "start": part["start"],
+                        "end": part["end"],
+                        "raw_text": raw_text,
+                        "text": part["text"],
+                    }
+                )
+
+    try:
+        write_cache(
+            cache_file,
+            source_path,
+            processed,
+            model=model,
+            language=lang,
+            simplified=sim,
+            clean_fillers=clean,
+            start=start,
+            end=end,
+            extra={"vad": use_vad, "audio_duration": round(audio_len / float(DEFAULT_SR), 3)},
+            word_timestamps=word_ts,
+        )
+    except OSError:
+        # 缓存目录只读或受限时优雅降级，不丢弃已完成转写结果
+        pass
+
+    return _build_result(
+        source_path,
+        model=model,
+        language=lang,
+        start=start,
+        end=end,
+        simplified=sim,
+        clean_fillers=clean,
+        use_vad=use_vad,
+        cached=False,
+        segments=processed,
+        word_timestamps=word_ts,
+    )
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def _format_time(seconds: float) -> str:
+    value = max(0.0, float(seconds))
+    hours = int(value // 3600)
+    minutes = int((value % 3600) // 60)
+    secs = value % 60
+    return f"{hours:02d}:{minutes:02d}:{secs:06.3f}"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="本地离线语音转写（faster-whisper，cpu/int8，0 积分）",
+    )
+    parser.add_argument("source", nargs="?", help="音频或视频文件路径（--warmup 时可省略）")
+    parser.add_argument(
+        "--model",
+        choices=("tiny", "base", "small"),
+        default=DEFAULT_MODEL,
+        help="whisper 模型（默认 base）",
+    )
+    parser.add_argument(
+        "--lang",
+        default=DEFAULT_LANGUAGE,
+        help="语言代码（默认 zh；传 auto 自动识别）",
+    )
+    parser.add_argument("--start", type=float, default=None, help="起始秒")
+    parser.add_argument("--end", type=float, default=None, help="结束秒")
+    parser.add_argument("--no-vad", action="store_true", help="关闭 VAD 过滤")
+    parser.add_argument(
+        "--traditional",
+        action="store_true",
+        help="保留繁体，不做繁转简",
+    )
+    parser.add_argument(
+        "--keep-fillers",
+        action="store_true",
+        help="保留口水词（默认清洗）",
+    )
+    parser.add_argument(
+        "--word-timestamps",
+        action="store_true",
+        help="导出词级时间戳（默认关闭）",
+    )
+    parser.add_argument("--json", action="store_true", help="输出 JSON")
+    parser.add_argument("--plain", action="store_true", help="只输出纯文本")
+    parser.add_argument("--force", action="store_true", help="强制忽略缓存重新推理")
+    parser.add_argument("--warmup", action="store_true", help="预热模型（不传 source 则只预热）")
+    parser.add_argument("--cache-dir", default=None, help="自定义缓存目录")
+    return parser
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    _common.ensure_utf8_stdio()
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        if args.warmup and not args.source:
+            warmup_model(args.model)
+            print(f"模型 {args.model} 预热完成（faster-whisper, cpu/int8）。")
+            return 0
+
+        if not args.source:
+            parser.error("请提供音频/视频文件路径（或使用 --warmup 仅预热模型）")
+
+        result = transcribe(
+            args.source,
+            model=args.model,
+            language=args.lang,
+            start=args.start,
+            end=args.end,
+            use_vad=not args.no_vad,
+            simplified=not args.traditional,
+            clean_fillers=not args.keep_fillers,
+            force=args.force,
+            warmup=args.warmup,
+            cache_dir=args.cache_dir,
+            word_timestamps=args.word_timestamps,
+        )
+    except _common.BrainError as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # 兜底：给用户一句人话，不甩原始堆栈
+        print(f"错误：转写失败（{exc}）", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.plain:
+        print("\n".join(seg["text"] for seg in result["segments"] if seg["text"]))
+    else:
+        for seg in result["segments"]:
+            stamp = f"[{_format_time(seg['start'])} --> {_format_time(seg['end'])}]"
+            print(f"{stamp} {seg['text']}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

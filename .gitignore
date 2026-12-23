@@ -1,0 +1,85 @@
+# ==========================================
+# 剪映 / CapCut 官方 MCP Skill 项目忽略清单
+# ==========================================
+
+# --- 1. 密钥与环境变量（绝对不能上传） ---
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# --- 2. 测试素材目录 ---
+temp_media/
+
+# --- 3. 常见音视频大文件 ---
+# 视频
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.wmv
+*.flv
+*.webm
+*.m4v
+*.ts
+*.mts
+*.m2ts
+*.mxf
+*.rmvb
+*.3gp
+
+# 音频
+*.mp3
+*.wav
+*.flac
+*.aac
+*.m4a
+*.ogg
+*.wma
+*.aiff
+*.opus
+
+# 工程大文件
+*.psd
+*.prproj
+*.aep
+
+# --- 4. 剪映 / CapCut 缓存与临时草稿文件 ---
+JianyingPro Drafts/
+CapCut Drafts/
+jianying_cache/
+capcut_cache/
+.cache/
+cache/
+Cache/
+video_cache/
+audio_cache/
+draft_content.json.bak
+draft_meta_info.json.bak
+*.tmp
+*.bak
+*.log
+
+# --- 5. Windows 与跨系统垃圾文件 ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+*.lnk
+.DS_Store
+
+# --- 6. 常见脚本运行环境与编辑器缓存 ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+node_modules/
+npm-debug.log*
+pnpm-debug.log*
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json

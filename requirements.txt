@@ -1,0 +1,23 @@
+# CapCut / 剪映双引擎 Skill Python 依赖清单
+# ============================================================
+# 说明：
+# - 零第三方依赖（纯 Python 标准库 + 独立版 FFmpeg/ffprobe）：
+#     scripts/env_check.py
+#     scripts/brain/media.py probe
+#     scripts/brain/loudness.py
+#     scripts/plain_draft/（引擎 1，P1-3）
+# - 以下均为本地 0 积分大脑分析层（scripts/brain/）可选增强依赖：
+#     media sheet/strip            -> Pillow
+#     select 技术废片体检           -> Pillow, numpy
+#     frame 按需人脸构图参谋         -> numpy, opencv-python-headless
+#     asr 本地离线语音转写           -> numpy, faster-whisper, opencc-python-reimplemented
+#
+# 一键安装命令：
+#   python -m pip install --user -r requirements.txt
+# ============================================================
+
+Pillow>=10.0.0
+numpy>=1.26.0
+opencv-python-headless>=4.9.0
+faster-whisper>=1.1.0
+opencc-python-reimplemented>=0.1.7
