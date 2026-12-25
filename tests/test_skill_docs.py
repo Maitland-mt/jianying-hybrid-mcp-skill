@@ -14,6 +14,9 @@ SKILLS_DIR = REPO_ROOT / "skills"
 SKILL_MD = REPO_ROOT / "SKILL.md"
 EDITING_RULES_MD = SKILLS_DIR / "EDITING_RULES.md"
 ENV_SETUP_MD = SKILLS_DIR / "ENV_SETUP.md"
+PRESETS_DIR = SKILLS_DIR / "presets"
+SHORT_NEWS_PRESET_MD = PRESETS_DIR / "short_news.md"
+DEFAULT_PRESET_MD = PRESETS_DIR / "default.md"
 
 # 严禁出现在新版 SKILL.md / EDITING_RULES.md 中的豆包专属概念与旧版双文件夹 handoff 残留
 FORBIDDEN_TERMS = (
@@ -45,7 +48,7 @@ FORBIDDEN_TERMS = (
 class TestSkillDocs(unittest.TestCase):
     def test_skill_docs_exist_and_utf8_no_bom_lf(self) -> None:
         self.assertFalse((SKILLS_DIR / "SKILL.md").exists(), "仓库内不应保留旧路径 skills/SKILL.md")
-        for path in (SKILL_MD, EDITING_RULES_MD, ENV_SETUP_MD):
+        for path in (SKILL_MD, EDITING_RULES_MD, ENV_SETUP_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
             self.assertTrue(path.is_file(), f"缺少文档：{path}")
             raw = path.read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"不允许 UTF-8 BOM：{path.name}")
@@ -54,7 +57,7 @@ class TestSkillDocs(unittest.TestCase):
             self.assertGreater(len(text.strip()), 200)
 
     def test_zero_doubao_and_legacy_handoff_remnants(self) -> None:
-        for path in (SKILL_MD, EDITING_RULES_MD):
+        for path in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
             text = path.read_text(encoding="utf-8")
             lowered = text.lower()
             for term in FORBIDDEN_TERMS:
@@ -101,6 +104,56 @@ class TestSkillDocs(unittest.TestCase):
             child_text = child_doc.read_text(encoding="utf-8")
             self.assertIn("../SKILL.md", child_text, f"{child_doc.name} 应指向 ../SKILL.md")
             self.assertNotIn("(SKILL.md)", child_text, f"{child_doc.name} 不应残留旧相对链接 (SKILL.md)")
+
+    def test_v0_2_s1_three_layer_structure_cards_and_zero_drift(self) -> None:
+        skill_lines = SKILL_MD.read_text(encoding="utf-8").splitlines()
+        rules_lines = EDITING_RULES_MD.read_text(encoding="utf-8").splitlines()
+        short_news_lines = SHORT_NEWS_PRESET_MD.read_text(encoding="utf-8").splitlines()
+        default_lines = DEFAULT_PRESET_MD.read_text(encoding="utf-8").splitlines()
+
+        self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
+        self.assertLessEqual(len(rules_lines), 75, "EDITING_RULES.md 应瘦身至 ~60 行")
+        self.assertTrue(30 <= len(short_news_lines) <= 50, "short_news.md 应在 30–50 行")
+        self.assertTrue(30 <= len(default_lines) <= 50, "default.md 应在 30–50 行")
+
+        skill_text = "\n".join(skill_lines)
+        for phrase in (
+            "强停顿红线",
+            "前台极简化",
+            "【开工卡】",
+            "【确认卡 ①：先定口播/文案骨架】",
+            "【确认卡 ②：再定画面与收尾】",
+            "黄色上衣阿姨（村民）",
+            "STOP_IF_UNCONFIRMED",
+            "export_range",
+            "visible",
+            "skills/presets/short_news.md",
+            "skills/presets/default.md",
+            "活动花絮",
+            "访谈",
+            "Vlog / 风景片",
+            "探店打卡",
+            "-0.78",
+        ):
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 V0.2-S1 关键内容：{phrase!r}")
+
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+
+        # 7 处历史文档/代码漂移必须清零
+        forbidden_drifts = (
+            "-0.62",
+            "顶部 10% 以外",
+            "8s 上限",
+            "姓名条",
+            '"volume": 0.0',
+            "3.16",
+            "只引用原片绝对路径",
+            "60fps",
+        )
+        for doc in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
+            doc_text = doc.read_text(encoding="utf-8")
+            for drift in forbidden_drifts:
+                self.assertNotIn(drift, doc_text, f"{doc.name} 残留漂移表述：{drift!r}")
 
     def test_v1_0_1_doc_contracts_and_real_mcp_symbols(self) -> None:
         from scripts import mcp_adapter
@@ -242,6 +295,130 @@ class TestSkillDocs(unittest.TestCase):
         for rel in sorted(set(matches)):
             target = REPO_ROOT / rel
             self.assertTrue(target.is_file(), f"SKILL.md 引用了不存在的文件：{rel}")
+
+    def test_v0_2_p3_rules_presets_and_guardrail_2_sync(self) -> None:
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        rules_text = EDITING_RULES_MD.read_text(encoding="utf-8")
+        short_news_text = SHORT_NEWS_PRESET_MD.read_text(encoding="utf-8")
+        default_text = DEFAULT_PRESET_MD.read_text(encoding="utf-8")
+        arch_path = REPO_ROOT / "ARCHITECTURE.md"
+
+        # 1. 横/竖已定稿字幕默认值 & 清除“待定/待实测微调”过期措辞
+        for preset_name, preset_text in (
+            ("short_news.md", short_news_text),
+            ("default.md", default_text),
+        ):
+            for required in (
+                "16:9 横屏",
+                "font_size: 6.0",
+                "transform_y: -0.78",
+                "9:16 竖屏",
+                "font_size: 10.0",
+                "transform_y: -0.55",
+                "#FFFFFF",
+                "#000000",
+                "border_width: 0.08",
+            ):
+                self.assertIn(required, preset_text, f"{preset_name} 缺少定稿字幕参数：{required!r}")
+            for stale in ("待 `V0.2-T1` 双真片实测微调", "推荐初稿值", "待定", "实测微调", "T1` 实测按需调整"):
+                self.assertNotIn(stale, preset_text, f"{preset_name} 残留过期措辞：{stale!r}")
+
+        # 2. 按形态硬分流 + 大素材池快筛 + STOP_TOOL_LOOP 收紧
+        for doc_name, doc_text in (("SKILL.md", skill_text), ("EDITING_RULES.md", rules_text)):
+            self.assertIn("严禁运行 `asr.py` 与 `loudness.py`", doc_text, f"{doc_name} 缺少禁跑 ASR/响度硬分流")
+            self.assertIn("media.py probe-dir", doc_text, f"{doc_name} 缺少 probe-dir 指引")
+            self.assertIn("media.py overview", doc_text, f"{doc_name} 缺少 overview 指引")
+            self.assertIn("select.py", doc_text, f"{doc_name} 缺少 select.py 可选说明")
+            self.assertIn("±1 EV", doc_text, f"{doc_name} 缺少暗片曝光带图接力提示")
+            self.assertIn("≥1 EV", doc_text, f"{doc_name} 缺少跨镜亮度跳差提示")
+            self.assertIn("高频抖动", doc_text, f"{doc_name} 缺少抖片带图接力提示")
+            self.assertIn("cli.py register", doc_text, f"{doc_name} 缺少 cli.py register 授权指引")
+            self.assertIn("严禁未经用户同意自动调用 `cli.py register`", doc_text, f"{doc_name} 缺少禁自动登记红线")
+
+        for phrase in (
+            "严禁在确认卡 ① 前提前跑 `validate`",
+            "STOP_IF_UNCONFIRMED",
+            "严禁顺手追加响度或重渲染自检循环",
+        ):
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少防加戏收紧条款：{phrase!r}")
+        self.assertNotIn("STOP_TOOL_LOOP", skill_text, "SKILL.md 不应残留旧回执名 STOP_TOOL_LOOP")
+
+        # 3. 内部护栏 ② 新口径一致，无残留旧表述（ARCHITECTURE.md 仅在存在时校验，确保净室排除后单测全绿）
+        new_guardrail_core = "仅在用户彻底退出剪映主程序及托盘并明确授权后，才允许通过独立子命令 `cli.py register` 经 5 道防写坏铁律安全追加登记"
+        guardrail_docs = [("SKILL.md", skill_text)]
+        if arch_path.is_file():
+            guardrail_docs.append(("ARCHITECTURE.md", arch_path.read_text(encoding="utf-8")))
+        for name, text in guardrail_docs:
+            self.assertIn("`cli.py build` 严禁自动触碰 `root_meta_info.json`", text, f"{name} 缺少 build 禁触碰口径")
+            self.assertIn(new_guardrail_core, text, f"{name} 缺少护栏 ② 受控登记口径")
+            for old_phrase in ("严禁读写 `root_meta_info.json`", "不碰 `root_meta_info.json`"):
+                self.assertNotIn(old_phrase, text, f"{name} 残留旧护栏 ② 表述：{old_phrase!r}")
+
+
+    def test_v0_2_p4_lightweight_model_guards(self) -> None:
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        skill_lines = skill_text.splitlines()
+        self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
+
+        mandatory_step_line = next((line for line in skill_lines if "必做前置步" in line), None)
+        self.assertIsNotNone(mandatory_step_line, "SKILL.md 缺少「必做前置步」条款")
+        assert mandatory_step_line is not None
+        for phrase in (
+            "与 env_check.py 同级",
+            "严禁因顶层 SKILL.md 已加载而跳过",
+            "skills/EDITING_RULES.md",
+            "skills/presets/*.md",
+            "short_news.md",
+            "选片与写计划",
+        ):
+            self.assertIn(phrase, mandatory_step_line, f"必做前置步缺少关键内容：{phrase!r}")
+
+        self.assertIn(
+            "[一步直接出完整稿（仅跳过卡②，仍保留备选）]",
+            skill_text,
+            "确认卡 ① 第 3 项应注明仅跳过卡②且仍保留备选",
+        )
+        self.assertNotIn("[一步直接出完整稿] /", skill_text, "不应残留旧的一步出稿措辞")
+
+        asr_line = next((line for line in skill_lines if "scripts/brain/asr.py" in line), None)
+        self.assertIsNotNone(asr_line, "SKILL.md 缺少 asr.py 命令示例")
+        assert asr_line is not None
+        self.assertIn("--out", asr_line, "asr.py 命令行应注明可选 --out <path>")
+        self.assertIn("stdout", asr_line, "asr.py 命令行应注明默认输出 stdout")
+
+
+    def test_v0_2_p5_final_polish_rules(self) -> None:
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        skill_lines = skill_text.splitlines()
+        rules_text = EDITING_RULES_MD.read_text(encoding="utf-8")
+
+        # 1. SKILL.md 保持 ≤200 行，且 STOP_TOOL_LOOP 已彻底清零
+        self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
+        self.assertNotIn("STOP_TOOL_LOOP", skill_text, "SKILL.md 不应残留 STOP_TOOL_LOOP")
+
+        # 2. 确认后直进 build、严禁重复要求确认
+        self.assertIn("严禁重复要求确认", skill_text, "SKILL.md 缺少「严禁重复要求确认」条款")
+
+        # 3. 大素材池 overview 阈值统一降至 >8，旧 >20 零残留
+        self.assertIn(">8", skill_text, "SKILL.md 缺少 >8 快筛阈值")
+        self.assertNotIn(">20", skill_text, "SKILL.md 不应残留旧 >20 阈值")
+
+        # 4. select.py unstable 不得静默放过
+        self.assertIn("unstable", skill_text, "SKILL.md 缺少 select.py unstable 接力说明")
+        self.assertIn("静默放过", skill_text, "SKILL.md 缺少不自行静默放过条款")
+
+        # 5. Windows Bash 路径提示
+        self.assertIn("正斜杠", skill_text, "SKILL.md 缺少 Windows Bash 正斜杠路径提示")
+        self.assertIn("UNC", skill_text, "SKILL.md 缺少反斜杠 UNC 通配符报错提示")
+
+        # 6. EDITING_RULES.md 运镜相位与备选同画幅规范
+        for phrase in (
+            "区分运镜相位",
+            "纯相位切点原则",
+            "不限于航拍",
+            "同画幅",
+        ):
+            self.assertIn(phrase, rules_text, f"EDITING_RULES.md 缺少关键规范：{phrase!r}")
 
 
 if __name__ == "__main__":

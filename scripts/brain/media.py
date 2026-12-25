@@ -44,6 +44,30 @@ DEFAULT_LABEL_HEIGHT = 26
 # 文件名中不参与判断的字符
 _ROTATION_KEYS = ("rotate", "rotation")
 
+# 批量扫描目录时识别的视频扩展名
+VIDEO_EXTENSIONS = {
+    ".mp4",
+    ".mov",
+    ".mkv",
+    ".avi",
+    ".webm",
+    ".m4v",
+    ".flv",
+    ".ts",
+    ".mts",
+    ".m2ts",
+    ".wmv",
+    ".mpg",
+    ".mpeg",
+    ".3gp",
+}
+
+# 总览图配色
+_OVERVIEW_CARD_BG = (32, 32, 32)
+_OVERVIEW_SLOT_BG = (12, 12, 12)
+_OVERVIEW_PLACEHOLDER_BG = (44, 24, 24)
+_OVERVIEW_PLACEHOLDER_TEXT = (232, 150, 150)
+
 
 class MediaError(_common.BrainError):
     """媒体探测或抽帧拼图失败。"""
@@ -315,6 +339,171 @@ def probe(
     except json.JSONDecodeError as exc:
         raise MediaError(f"ffprobe 输出无法解析为 JSON：{exc}") from exc
     return parse_probe_json(payload, path=source)
+
+
+# ---------------------------------------------------------------- 批量目录探测
+
+
+def _require_directory(directory: PathLike) -> Path:
+    root = Path(directory)
+    if not root.is_dir():
+        raise MediaError(f"找不到素材目录：{root}")
+    return root.resolve()
+
+
+def _list_video_files(root: Path, recursive: bool) -> list[Path]:
+    if recursive:
+        candidates = [item for item in root.rglob("*") if item.is_file()]
+    else:
+        candidates = [item for item in root.iterdir() if item.is_file()]
+    videos: list[tuple[str, Path]] = []
+    for item in candidates:
+        rel_parts = item.relative_to(root).parts
+        if any(part.startswith(".") for part in rel_parts):
+            continue
+        if item.suffix.lower() not in VIDEO_EXTENSIONS:
+            continue
+        rel_key = "/".join(rel_parts).casefold()
+        videos.append((rel_key, item.resolve()))
+    videos.sort(key=lambda pair: pair[0])
+    return [path for _, path in videos]
+
+
+def iter_video_files(directory: PathLike, *, recursive: bool = False) -> list[Path]:
+    """扫描目录内的视频素材文件（跳过隐藏文件，按相对路径确定性排序）。"""
+    root = _require_directory(directory)
+    return _list_video_files(root, recursive)
+
+
+def _assign_media_ids(root: Path, records: Sequence[dict[str, Any]]) -> list[str]:
+    """优先使用唯一 stem 作为 id；重名回退相对路径，再冲突追加 _2/_3。"""
+    stems: list[str] = []
+    relatives: list[str] = []
+    for record in records:
+        path = Path(str(record.get("path", "")))
+        try:
+            relative = path.resolve().relative_to(root.resolve()).as_posix()
+        except Exception:
+            relative = path.name or str(path)
+        stems.append(path.stem)
+        relatives.append(relative)
+    counts: dict[str, int] = {}
+    for stem in stems:
+        key = stem.casefold()
+        counts[key] = counts.get(key, 0) + 1
+    used: set[str] = set()
+    ids: list[str] = []
+    for stem, relative in zip(stems, relatives):
+        base = stem if counts.get(stem.casefold(), 0) == 1 else relative
+        if not base:
+            base = relative or "media"
+        candidate = base
+        suffix = 2
+        while candidate.casefold() in used:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        used.add(candidate.casefold())
+        ids.append(candidate)
+    return ids
+
+
+def build_media_index_payload(
+    directory: PathLike,
+    files: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """把 probe_dir 的探测记录转换为 frame.py 可直接消费的 media_index 结构。
+
+    关键防双交换红线：width/height 填 coded_width/coded_height，rotation 填归一化
+    旋转角，display_width/display_height 另附真实显示宽高；这样 frame.display_size
+    在 rotation=90/270 时只会交换一次，不会发生二次交换。
+    """
+    root = Path(directory)
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+    records = list(files)
+    if isinstance(files, dict) and isinstance(files.get("files"), list):  # type: ignore[arg-type]
+        records = list(files["files"])  # type: ignore[index]
+    ids = _assign_media_ids(root_resolved, records)
+    entries: list[dict[str, Any]] = []
+    for record, media_id in zip(records, ids):
+        path_text = str(record.get("path", ""))
+        name = Path(path_text).name if path_text else ""
+        coded_width = record.get("coded_width")
+        if coded_width is None:
+            coded_width = record.get("width")
+        coded_height = record.get("coded_height")
+        if coded_height is None:
+            coded_height = record.get("height")
+        rotation_raw = _to_float(record.get("rotation"))
+        rotation = _normalize_rotation(rotation_raw if rotation_raw is not None else 0.0)
+        entries.append(
+            {
+                "id": media_id,
+                "name": name,
+                "path": path_text,
+                "width": coded_width,
+                "height": coded_height,
+                "rotation": rotation,
+                "display_width": record.get("width"),
+                "display_height": record.get("height"),
+                "rotation_swapped": bool(record.get("rotation_swapped", False)),
+                "duration": record.get("duration"),
+                "fps": record.get("fps"),
+                "has_audio": bool(record.get("has_audio", False)),
+                "video_codec": record.get("video_codec"),
+                "audio_codec": record.get("audio_codec"),
+            }
+        )
+    return {"dir": str(root_resolved), "count": len(entries), "files": entries}
+
+
+def probe_dir(
+    directory: PathLike,
+    *,
+    output_index: Optional[PathLike] = None,
+    recursive: bool = False,
+    ffprobe: Optional[str] = None,
+    timeout: Optional[float] = 60.0,
+    path_env: Optional[str] = None,
+) -> dict[str, Any]:
+    """单次批量扫描目录内视频素材，逐条探测并可选写出 media_index.json。"""
+    root = _require_directory(directory)
+    paths = _list_video_files(root, recursive)
+    executable = ffprobe
+    if paths and not executable:
+        executable = _common.find_ffprobe(path_env=path_env)
+    files: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            files.append(
+                probe(
+                    path,
+                    ffprobe=executable,
+                    timeout=timeout,
+                    path_env=path_env,
+                )
+            )
+        except MediaError as exc:
+            errors.append({"path": str(path), "error": str(exc)})
+    index_path: Optional[str] = None
+    if output_index is not None:
+        payload = build_media_index_payload(root, files)
+        target = Path(output_index)
+        _common.write_json(target, payload)
+        index_path = str(target.resolve())
+    return {
+        "dir": str(root),
+        "recursive": bool(recursive),
+        "count": len(files),
+        "error_count": len(errors),
+        "files": files,
+        "errors": errors,
+        "output_index": index_path,
+        "next_step_hint": "请先读取 skills/EDITING_RULES.md 及对应预设文件（skills/presets/short_news.md 或 default.md），再进入选片与写计划。",
+    }
 
 
 # ---------------------------------------------------------------- 抽帧（内存管道）
@@ -671,6 +860,336 @@ def build_strip(
     )
 
 
+# ---------------------------------------------------------------- 多素材总览图
+
+
+def _require_positive_int(name: str, value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise MediaError(f"{name} 必须为正整数")
+    return value
+
+
+def _overview_format(image_format: str) -> tuple[str, str]:
+    text = str(image_format or "").strip().lower().lstrip(".")
+    mapping = {
+        "jpg": ("JPEG", "jpg"),
+        "jpeg": ("JPEG", "jpeg"),
+        "png": ("PNG", "png"),
+        "webp": ("WEBP", "webp"),
+    }
+    if text not in mapping:
+        raise MediaError(
+            f"不支持的图片格式：{image_format!r}（仅支持 jpg/jpeg/png/webp）"
+        )
+    return mapping[text]
+
+
+def _format_overview_duration(seconds: Optional[float]) -> str:
+    value = _to_float(seconds)
+    if value is None:
+        return "--:--.-"
+    tenths = int(round(max(0.0, value) * 10.0))
+    minutes, remain = divmod(tenths, 600)
+    secs, tenth = divmod(remain, 10)
+    return f"{minutes:02d}:{secs:02d}.{tenth}"
+
+
+def _measure_text(draw: Any, text: str, font: Any) -> float:
+    try:
+        return float(draw.textlength(text, font=font))
+    except Exception:
+        try:
+            bbox = draw.textbbox((0, 0), text, font=font)
+            return float(bbox[2] - bbox[0])
+        except Exception:
+            return float(len(text)) * 10.0
+
+
+def _truncate_text_to_width(draw: Any, text: str, font: Any, max_width: float) -> str:
+    if max_width <= 0:
+        return ""
+    if _measure_text(draw, text, font) <= max_width:
+        return text
+    ellipsis = "…"
+    if _measure_text(draw, ellipsis, font) > max_width:
+        ellipsis = "..."
+        if _measure_text(draw, ellipsis, font) > max_width:
+            return ""
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if _measure_text(draw, text[:mid] + ellipsis, font) <= max_width:
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low].rstrip() + ellipsis
+
+
+def _contain_frame(frame: Any, slot_w: int, slot_h: int, resample: Any) -> Any:
+    src_w, src_h = frame.size
+    if src_w <= 0 or src_h <= 0:
+        raise MediaError("抽出的帧尺寸异常")
+    scale = min(slot_w / float(src_w), slot_h / float(src_h))
+    new_w = max(1, min(slot_w, int(round(src_w * scale))))
+    new_h = max(1, min(slot_h, int(round(src_h * scale))))
+    return frame.resize((new_w, new_h), resample)
+
+
+def build_overview(
+    directory: PathLike,
+    output_dir: PathLike,
+    *,
+    per_page: int = 16,
+    columns: int = 2,
+    frame_count: int = 3,
+    tile_width: int = 160,
+    recursive: bool = False,
+    prefix: str = "overview",
+    image_format: str = "jpg",
+    font_path: Optional[str] = None,
+    ffmpeg: Optional[str] = None,
+    ffprobe: Optional[str] = None,
+    path_env: Optional[str] = None,
+    timeout: Optional[float] = 90.0,
+) -> dict[str, Any]:
+    """把多条视频按分页拼成少量总览图，每条抽前/中/后代表帧并绘制中文标签。"""
+    per_page = _require_positive_int("per_page", per_page)
+    columns = _require_positive_int("columns", columns)
+    frame_count = _require_positive_int("frame_count", frame_count)
+    tile_width = _require_positive_int("tile_width", tile_width)
+    pil_format, extension = _overview_format(image_format)
+    root = _require_directory(directory)
+    out_root = Path(output_dir).resolve()
+    paths = _list_video_files(root, recursive)
+    count = len(paths)
+    if not paths:
+        return {
+            "dir": str(root),
+            "output_dir": str(out_root),
+            "per_page": per_page,
+            "columns": columns,
+            "frame_count": frame_count,
+            "count": 0,
+            "page_count": 0,
+            "pages": [],
+            "errors": [],
+        }
+
+    page_count = int(math.ceil(count / float(per_page)))
+    ffprobe_exe = ffprobe or _common.find_ffprobe(path_env=path_env)
+    ffmpeg_exe = ffmpeg or _common.find_ffmpeg(path_env=path_env)
+    Image, ImageDraw, ImageFont = _import_pil()
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    slot_w = int(tile_width)
+    slot_h = max(1, int(round(tile_width * 9 / 16)))
+    frame_gap = 4
+    card_width = frame_count * slot_w + max(0, frame_count - 1) * frame_gap
+    label_font_size = max(12, min(18, int(round(tile_width / 10.0))))
+    label_height = max(24, label_font_size + 12)
+    card_height = label_height + slot_h
+    header_height = 40
+    padding = 10
+    card_gap = 10
+    text_pad = 6
+    title_font = _load_font(ImageFont, 20, font_path)
+    label_font = _load_font(ImageFont, label_font_size, font_path)
+    placeholder_font = _load_font(ImageFont, max(14, label_font_size), font_path)
+    digits = 3 if page_count >= 100 else 2
+
+    pages: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for page_index in range(page_count):
+        page_no = page_index + 1
+        start = page_index * per_page
+        chunk = paths[start : start + per_page]
+        effective_cols = min(columns, len(chunk))
+        rows = int(math.ceil(len(chunk) / float(effective_cols)))
+        page_width = (
+            padding * 2
+            + effective_cols * card_width
+            + max(0, effective_cols - 1) * card_gap
+        )
+        page_height = (
+            header_height
+            + padding
+            + rows * card_height
+            + max(0, rows - 1) * card_gap
+            + padding
+        )
+        canvas = Image.new("RGB", (page_width, page_height), DEFAULT_BG)
+        draw = ImageDraw.Draw(canvas)
+
+        draw.rectangle([0, 0, page_width, header_height], fill=DEFAULT_HEADER_BG)
+        title_text = (
+            f"{root.name or str(root)} · 总览 第 {page_no}/{page_count} 页 · 共 {count} 条"
+        )
+        try:
+            tbox = draw.textbbox((0, 0), title_text, font=title_font)
+            title_h = tbox[3] - tbox[1]
+        except Exception:
+            title_h = 20
+        draw.text(
+            (padding, max(2, (header_height - title_h) // 2 - 2)),
+            title_text,
+            font=title_font,
+            fill=DEFAULT_TEXT_COLOR,
+        )
+
+        page_items: list[dict[str, Any]] = []
+        for local_index, path in enumerate(chunk):
+            global_index = start + local_index + 1
+            row = local_index // effective_cols
+            col = local_index % effective_cols
+            card_x = padding + col * (card_width + card_gap)
+            card_y = header_height + padding + row * (card_height + card_gap)
+            info: dict[str, Any] = {}
+            timestamps: list[float] = []
+            decoded_frames: list[Any] = []
+            error_text: Optional[str] = None
+            try:
+                info = probe(
+                    path,
+                    ffprobe=ffprobe_exe,
+                    timeout=timeout,
+                    path_env=path_env,
+                )
+                timestamps = sample_timestamps(info.get("duration"), frame_count)
+                for timestamp in timestamps:
+                    png_bytes = extract_frame_png(
+                        path,
+                        timestamp,
+                        ffmpeg=ffmpeg_exe,
+                        timeout=timeout,
+                        path_env=path_env,
+                    )
+                    with Image.open(io.BytesIO(png_bytes)) as raw_frame:
+                        raw_frame.load()
+                        decoded_frames.append(raw_frame.convert("RGB"))
+            except Exception as exc:
+                error_text = str(exc) if isinstance(exc, MediaError) else f"{type(exc).__name__}: {exc}"
+                errors.append({"path": str(path), "error": error_text})
+                decoded_frames = []
+
+            duration_text = _format_overview_duration(info.get("duration"))
+            draw.rectangle(
+                [card_x, card_y, card_x + card_width - 1, card_y + label_height - 1],
+                fill=DEFAULT_LABEL_BG,
+            )
+            prefix_text = f"#{global_index:02d}  {duration_text}  "
+            try:
+                lbbox = draw.textbbox((0, 0), prefix_text, font=label_font)
+                lh = lbbox[3] - lbbox[1]
+            except Exception:
+                lh = label_font_size
+            text_y = card_y + max(1, (label_height - lh) // 2 - 1)
+            text_x = card_x + text_pad
+            draw.text(
+                (text_x, text_y),
+                prefix_text,
+                font=label_font,
+                fill=DEFAULT_TEXT_COLOR,
+            )
+            prefix_width = _measure_text(draw, prefix_text, label_font)
+            available = card_width - 2 * text_pad - prefix_width
+            filename_text = _truncate_text_to_width(
+                draw, path.name, label_font, available
+            )
+            if filename_text:
+                draw.text(
+                    (text_x + prefix_width, text_y),
+                    filename_text,
+                    font=label_font,
+                    fill=DEFAULT_TEXT_COLOR,
+                )
+
+            body_y = card_y + label_height
+            if error_text is not None:
+                draw.rectangle(
+                    [card_x, body_y, card_x + card_width - 1, body_y + slot_h - 1],
+                    fill=_OVERVIEW_PLACEHOLDER_BG,
+                )
+                placeholder = "读取失败"
+                try:
+                    pbox = draw.textbbox((0, 0), placeholder, font=placeholder_font)
+                    pw = pbox[2] - pbox[0]
+                    ph = pbox[3] - pbox[1]
+                except Exception:
+                    pw = len(placeholder) * label_font_size
+                    ph = label_font_size
+                draw.text(
+                    (
+                        card_x + max(0, (card_width - pw) // 2),
+                        body_y + max(0, (slot_h - ph) // 2 - 1),
+                    ),
+                    placeholder,
+                    font=placeholder_font,
+                    fill=_OVERVIEW_PLACEHOLDER_TEXT,
+                )
+            else:
+                for frame_idx in range(frame_count):
+                    slot_x = card_x + frame_idx * (slot_w + frame_gap)
+                    draw.rectangle(
+                        [slot_x, body_y, slot_x + slot_w - 1, body_y + slot_h - 1],
+                        fill=_OVERVIEW_SLOT_BG,
+                    )
+                    if frame_idx < len(decoded_frames):
+                        tile = _contain_frame(
+                            decoded_frames[frame_idx], slot_w, slot_h, resample
+                        )
+                        tw, th = tile.size
+                        canvas.paste(
+                            tile,
+                            (
+                                slot_x + (slot_w - tw) // 2,
+                                body_y + (slot_h - th) // 2,
+                            ),
+                        )
+
+            page_items.append(
+                {
+                    "index": global_index,
+                    "name": path.name,
+                    "path": str(path),
+                    "duration": info.get("duration"),
+                    "timestamps": timestamps,
+                    "ok": error_text is None,
+                    "error": error_text,
+                }
+            )
+
+        filename = f"{prefix}_{page_no:0{digits}d}.{extension}"
+        target = out_root / filename
+        save_kwargs: dict[str, Any] = {}
+        if pil_format in ("JPEG", "WEBP"):
+            save_kwargs["quality"] = 90
+        try:
+            canvas.save(str(target), format=pil_format, **save_kwargs)
+        except Exception as exc:
+            raise MediaError(f"保存总览图失败：{target}：{exc}") from exc
+        pages.append(
+            {
+                "page": page_no,
+                "path": str(target),
+                "count": len(chunk),
+                "items": page_items,
+            }
+        )
+
+    return {
+        "dir": str(root),
+        "output_dir": str(out_root),
+        "per_page": per_page,
+        "columns": columns,
+        "frame_count": frame_count,
+        "count": count,
+        "page_count": page_count,
+        "pages": pages,
+        "errors": errors,
+    }
+
+
 # 兼容常用简短别名
 sheet = build_sheet
 strip = build_strip
@@ -701,6 +1220,72 @@ def _build_parser() -> argparse.ArgumentParser:
     strip_parser.add_argument("--count", type=int, default=6)
     strip_parser.add_argument("--tile-width", type=int, default=240)
     strip_parser.add_argument("--title", default=None)
+
+    probe_dir_parser = sub.add_parser(
+        "probe-dir", help="批量扫描目录内全部视频素材并输出汇总 JSON"
+    )
+    probe_dir_parser.add_argument("dir", help="待扫描的素材目录")
+    probe_dir_parser.add_argument(
+        "--out", help="可选：汇总 JSON 输出文件（UTF-8 无 BOM）"
+    )
+    probe_dir_parser.add_argument(
+        "--output-index",
+        help="可选：额外写出 frame.py 可直接消费的 media_index.json",
+    )
+    probe_dir_parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="是否递归扫描子目录（默认只扫描当前目录）",
+    )
+
+    overview_parser = sub.add_parser(
+        "overview", help="批量抽帧拼多素材分页总览图（每条含中文标签）"
+    )
+    overview_parser.add_argument("dir", help="待生成总览图的素材目录")
+    overview_parser.add_argument("output_dir", help="总览图输出目录")
+    overview_parser.add_argument(
+        "--per-page",
+        type=int,
+        default=16,
+        help="每张总览图包含的素材条数（默认 16）",
+    )
+    overview_parser.add_argument(
+        "--columns",
+        type=int,
+        default=2,
+        help="每行排布的素材卡片列数（默认 2）",
+    )
+    overview_parser.add_argument(
+        "--frames",
+        type=int,
+        default=3,
+        help="每条素材抽取的代表帧数量（默认 3，即前/中/后）",
+    )
+    overview_parser.add_argument(
+        "--tile-width",
+        type=int,
+        default=160,
+        help="单帧槽位宽度像素（默认 160，高度按 16:9 计算）",
+    )
+    overview_parser.add_argument(
+        "--format",
+        dest="image_format",
+        default="jpg",
+        help="总览图格式：jpg/jpeg/png/webp（默认 jpg）",
+    )
+    overview_parser.add_argument(
+        "--prefix",
+        default="overview",
+        help="输出文件名前缀（默认 overview）",
+    )
+    overview_parser.add_argument(
+        "--recursive",
+        action="store_true",
+        help="是否递归扫描子目录（默认只扫描当前目录）",
+    )
+    overview_parser.add_argument(
+        "--out", help="可选：结果 JSON 输出文件（UTF-8 无 BOM）"
+    )
     return parser
 
 
@@ -736,6 +1321,36 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                 title=args.title,
             )
             print(f"帧条已生成：{output}")
+            return 0
+        if args.command == "probe-dir":
+            result = probe_dir(
+                args.dir,
+                output_index=args.output_index,
+                recursive=args.recursive,
+            )
+            if args.out:
+                _common.write_json(args.out, result)
+                print(f"汇总 JSON 已写入：{args.out}")
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "overview":
+            result = build_overview(
+                args.dir,
+                args.output_dir,
+                per_page=args.per_page,
+                columns=args.columns,
+                frame_count=args.frames,
+                tile_width=args.tile_width,
+                recursive=args.recursive,
+                prefix=args.prefix,
+                image_format=args.image_format,
+            )
+            if args.out:
+                _common.write_json(args.out, result)
+                print(f"总览结果 JSON 已写入：{args.out}")
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
     except (_common.BrainError, ValueError) as exc:
         print(f"错误：{exc}", file=sys.stderr)

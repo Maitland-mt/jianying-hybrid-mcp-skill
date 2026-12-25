@@ -62,14 +62,12 @@ from scripts.plain_draft.engine import build_and_write_draft
 
 DIRECTOR_CLAUSES = (
     "禁止自动添加段间转场",
-    "片头标题必须放在顶部安全区",
-    "调光调色仅改单素材调节滑块",
     "禁止多轮抽帧复核与反复自检",
 )
 
 
 def director_prompt(core: str) -> str:
-    """用 policy.build_director_prompt 构造带全部 4 条导演强约束的合规提示词。"""
+    """用 policy.build_director_prompt 构造带全部 2 条导演强约束的合规提示词。"""
     return policy.build_director_prompt(core)
 
 
@@ -1984,17 +1982,23 @@ class TestSecurityAuditRegressions(AdapterTestBase):
             client.create_and_submit_task("请剪辑开场口播", poll=False)
         self.assertEqual(transport.call_count, 0)
 
-        negated = "标题不用放顶部 10%～20% 留白安全区，遮住人脸也行"
+        negated = "允许自动添加段间转场，不用手动补加"
         missing = policy.validate_director_prompt(negated)
         self.assertNotEqual(missing, [])
-        self.assertTrue(any("top_safe_zone_title" in item for item in missing))
+        self.assertTrue(any("no_auto_transition" in item for item in missing))
 
         built = policy.build_director_prompt(negated)
         self.assertEqual(policy.validate_director_prompt(built), [])
         self.assertIn(negated, built)
         for clause in policy.DIRECTOR_IRONCLAD_CLAUSES:
             self.assertIn(clause["clause_text"], built)
-        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 4)
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+        keys = {clause["key"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES}
+        self.assertEqual(keys, {"no_auto_transition", "no_multi_round_self_check"})
+        self.assertNotIn("top_safe_zone_title", keys)
+        self.assertNotIn("clip_adjust_no_filter_layer", keys)
+        self.assertNotIn("片头标题必须放在顶部安全区", built)
+        self.assertNotIn("调光调色仅改单素材调节滑块", built)
 
     # -- M2 ------------------------------------------------------------------
 

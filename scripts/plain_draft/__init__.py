@@ -7,7 +7,8 @@
 - plan：护栏 ③ 标准剪辑计划（edit_plan.json v1.0）Schema 与前置硬校验器
 - engine：纯自研明文草稿生成引擎（保留全部 P0-8 防拒连双 JSON 强一致字段）
 - verifier：独立草稿结构与 P0-8 防拒连双 JSON 交叉校验器
-- cli：命令行入口（validate / build / inspect，彻底移除 --force）
+- register：显式将明文草稿幂等登记到剪映首页索引（仅追加、原子写盘）
+- cli：命令行入口（validate / build / inspect / register，彻底移除 --force）
 """
 
 from __future__ import annotations
@@ -76,6 +77,13 @@ from .plan import (
     validate_edit_plan,
     validate_or_raise,
 )
+from .register import (
+    DraftRegisterError,
+    DraftRegisterResult,
+    build_store_entry,
+    normalize_index_path,
+    register_draft_to_index,
+)
 from .verifier import UPPER_UUID_RE, verify_generated_draft
 
 __all__ = [
@@ -110,6 +118,11 @@ __all__ = [
     "PlanValidationError",
     "DraftState",
     "ValidationResult",
+    "DraftRegisterError",
+    "DraftRegisterResult",
+    "normalize_index_path",
+    "build_store_entry",
+    "register_draft_to_index",
     "DraftBuildResult",
     "ensure_utf8_stdio",
     "new_uuid",

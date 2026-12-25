@@ -1,0 +1,167 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="440" viewBox="0 0 1140 440" role="img" aria-label="WorkBuddy 导入技能包三步操作示意图">
+  <title>WorkBuddy 导入剪映双引擎 AI 剪辑技能包三步点击示意图</title>
+  <defs>
+    <style>
+      .font { font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Arial, sans-serif; }
+      .mono { font-family: "Consolas", "SFMono-Regular", Menlo, Monaco, monospace; }
+    </style>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowHead" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 Z" fill="#dc2626"/>
+    </marker>
+    <marker id="miniArrow" markerWidth="7" markerHeight="7" refX="5.5" refY="3.5" orient="auto">
+      <path d="M0,0.8 L6,3.5 L0,6.2 Z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <!-- 浅色背景 -->
+  <rect x="0" y="0" width="1140" height="440" rx="18" fill="#f8fafc"/>
+  <rect x="1" y="1" width="1138" height="438" rx="17" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- 顶部标题 -->
+  <text x="36" y="46" class="font" font-size="20" font-weight="700" fill="#0f172a">在 WorkBuddy 导入技能包（3 步点击即可）</text>
+  <text x="36" y="70" class="font" font-size="13" fill="#64748b">示意图：无需解压压缩包，按实际菜单位置点 3 下即可启用</text>
+
+  <!-- ==================== 卡片 1：首页 -> 左侧进入「技能」 ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="36" y="96" width="332" height="278" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  </g>
+  <circle cx="62" cy="126" r="13" fill="#dc2626"/>
+  <text x="62" y="131" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#ffffff">1</text>
+  <text x="84" y="131" class="font" font-size="14.5" font-weight="700" fill="#0f172a">左侧「专家·技能·连接器」→「技能」</text>
+
+  <!-- 模拟窗口 1（首页） -->
+  <rect x="52" y="150" width="300" height="202" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- 左侧栏 -->
+  <rect x="52" y="150" width="98" height="202" rx="10" fill="#f1f5f9"/>
+  <rect x="140" y="150" width="10" height="202" fill="#f1f5f9"/>
+  <text x="62" y="172" class="font" font-size="11" font-weight="700" fill="#334155">WorkBuddy</text>
+  <rect x="61" y="185" width="76" height="16" rx="5" fill="#e2e8f0"/>
+  <text x="71" y="196.5" class="font" font-size="8.5" fill="#475569">+ 新建任务</text>
+  <rect x="61" y="207" width="44" height="7" rx="3.5" fill="#cbd5e1"/>
+
+  <!-- 左侧栏高亮项：专家·技能·连接器 -->
+  <rect x="56" y="220" width="90" height="24" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="2"/>
+  <text x="101" y="235.5" text-anchor="middle" class="font" font-size="9" font-weight="700" fill="#0f172a">专家·技能·连接器</text>
+
+  <!-- 左侧栏下方弱化占位 -->
+  <rect x="61" y="254" width="52" height="7" rx="3.5" fill="#cbd5e1"/>
+  <rect x="61" y="269" width="46" height="7" rx="3.5" fill="#e2e8f0"/>
+  <rect x="61" y="284" width="38" height="7" rx="3.5" fill="#e2e8f0"/>
+
+  <!-- 右侧首页极简骨架（无右上角添加技能按钮） -->
+  <text x="256" y="195" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#334155">WorkBuddy, 我帮你</text>
+  <rect x="206" y="204" width="100" height="14" rx="7" fill="#f1f5f9"/>
+  <rect x="209" y="206" width="30" height="10" rx="5" fill="#ffffff" stroke="#e2e8f0" stroke-width="0.8"/>
+  <!-- 对话输入框骨架 -->
+  <rect x="176" y="232" width="160" height="58" rx="9" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="188" y="245" width="96" height="6" rx="3" fill="#e2e8f0"/>
+  <circle cx="320" cy="274" r="8" fill="#cbd5e1"/>
+  <!-- 底部快捷提示气泡占位 -->
+  <rect x="176" y="302" width="96" height="14" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="176" y="322" width="124" height="14" rx="7" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- 子菜单弹窗（悬停弹出，覆盖在首页偏左处，红框高亮「技能」） -->
+  <g filter="url(#cardShadow)">
+    <rect x="150" y="210" width="76" height="74" rx="8" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+  </g>
+  <text x="163" y="230" class="font" font-size="10.5" fill="#64748b">专家</text>
+  <rect x="155" y="236" width="66" height="23" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="2.2"/>
+  <text x="173" y="251.5" text-anchor="middle" class="font" font-size="10.5" font-weight="700" fill="#dc2626">技能</text>
+  <text x="208" y="251.5" text-anchor="middle" class="font" font-size="10" font-weight="700" fill="#dc2626">←</text>
+  <text x="163" y="275" class="font" font-size="10.5" fill="#64748b">连接器</text>
+
+  <!-- 箭头 1 -> 2 -->
+  <line x1="374" y1="235" x2="399" y2="235" stroke="#dc2626" stroke-width="3" marker-end="url(#arrowHead)"/>
+
+  <!-- ==================== 卡片 2：技能页 -> 右上角「+ 添加技能」->「上传技能」 ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="404" y="96" width="332" height="278" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  </g>
+  <circle cx="430" cy="126" r="13" fill="#dc2626"/>
+  <text x="430" y="131" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#ffffff">2</text>
+  <text x="452" y="131" class="font" font-size="14" font-weight="700" fill="#0f172a">点「+ 添加技能」→「上传技能」</text>
+
+  <!-- 模拟窗口 2（技能页） -->
+  <rect x="420" y="150" width="300" height="202" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- 顶部栏 -->
+  <rect x="420" y="150" width="300" height="48" rx="10" fill="#eef2f6"/>
+  <rect x="420" y="188" width="300" height="10" fill="#eef2f6"/>
+  <text x="436" y="178" class="font" font-size="10.5" font-weight="700" fill="#0f172a">技能</text>
+  <rect x="466" y="167" width="54" height="14" rx="5" fill="#cbd5e1"/>
+  <rect x="526" y="167" width="44" height="14" rx="5" fill="#e2e8f0"/>
+
+  <!-- 右上角 + 添加技能按钮（第 1 处红框 + 角标 a） -->
+  <rect x="605" y="156" width="106" height="33" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="2.2"/>
+  <rect x="612" y="162" width="92" height="21" rx="5" fill="#0f172a"/>
+  <text x="658" y="176.5" text-anchor="middle" class="font" font-size="10.5" font-weight="700" fill="#ffffff">+ 添加技能</text>
+  <circle cx="606" cy="158" r="8" fill="#dc2626"/>
+  <text x="606" y="161.5" text-anchor="middle" class="font" font-size="9.5" font-weight="700" fill="#ffffff">a</text>
+
+  <!-- 占位技能卡片列表 -->
+  <rect x="434" y="214" width="136" height="58" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="444" y="228" width="76" height="8" rx="4" fill="#e2e8f0"/>
+  <rect x="444" y="244" width="110" height="6" rx="3" fill="#f1f5f9"/>
+  <rect x="444" y="256" width="92" height="6" rx="3" fill="#f1f5f9"/>
+  <rect x="434" y="282" width="136" height="58" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="444" y="296" width="84" height="8" rx="4" fill="#e2e8f0"/>
+  <rect x="444" y="312" width="104" height="6" rx="3" fill="#f1f5f9"/>
+
+  <!-- 连接小箭头：+ 添加技能 -> 下拉菜单 -->
+  <line x1="658" y1="190" x2="658" y2="201" stroke="#dc2626" stroke-width="2" marker-end="url(#miniArrow)"/>
+
+  <!-- 下拉菜单面板 -->
+  <rect x="582" y="204" width="128" height="114" rx="9" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="600" y="228" class="font" font-size="11.5" fill="#64748b">查找技能</text>
+
+  <!-- 高亮：上传技能（第 2 处红框 + 角标 b） -->
+  <rect x="589" y="238" width="114" height="36" rx="7" fill="#fef2f2" stroke="#dc2626" stroke-width="2.4"/>
+  <text x="625" y="261" text-anchor="middle" class="font" font-size="12" font-weight="700" fill="#dc2626">上传技能</text>
+  <rect x="659" y="246" width="38" height="20" rx="10" fill="#dc2626"/>
+  <text x="678" y="260" text-anchor="middle" class="font" font-size="9.5" font-weight="700" fill="#ffffff">点这里</text>
+  <circle cx="590" cy="240" r="8" fill="#dc2626"/>
+  <text x="590" y="243.5" text-anchor="middle" class="font" font-size="9.5" font-weight="700" fill="#ffffff">b</text>
+
+  <text x="600" y="298" class="font" font-size="11.5" fill="#64748b">创建技能</text>
+
+  <!-- 箭头 2 -> 3 -->
+  <line x1="742" y1="235" x2="767" y2="235" stroke="#dc2626" stroke-width="3" marker-end="url(#arrowHead)"/>
+
+  <!-- ==================== 卡片 3：导入技能弹窗 ==================== -->
+  <g filter="url(#cardShadow)">
+    <rect x="772" y="96" width="332" height="278" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  </g>
+  <circle cx="798" cy="126" r="13" fill="#dc2626"/>
+  <text x="798" y="131" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#ffffff">3</text>
+  <text x="820" y="131" class="font" font-size="14.5" font-weight="700" fill="#0f172a">在「导入技能」弹窗选中 .zip</text>
+
+  <!-- 模拟窗口 3（暗幕+中间浅色弹窗） -->
+  <rect x="788" y="150" width="300" height="202" rx="10" fill="#e2e8f0" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- 居中导入技能弹窗 -->
+  <rect x="814" y="160" width="248" height="182" rx="11" fill="#ffffff" stroke="#94a3b8" stroke-width="1.2"/>
+  <text x="830" y="182" class="font" font-size="12.5" font-weight="700" fill="#0f172a">导入技能</text>
+  <text x="1044" y="182" text-anchor="middle" class="font" font-size="13" fill="#94a3b8">×</text>
+
+  <!-- 拖拽上传区（红框高亮） -->
+  <rect x="828" y="192" width="220" height="62" rx="8" fill="#fef2f2" stroke="#dc2626" stroke-width="2" stroke-dasharray="6,4"/>
+  <path d="M938,205 L938,220 M932,211 L938,205 L944,211" fill="none" stroke="#dc2626" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="927" y="218" width="22" height="5" rx="2" fill="none" stroke="#dc2626" stroke-width="1.4"/>
+  <text x="938" y="242" text-anchor="middle" class="font" font-size="11.5" font-weight="700" fill="#0f172a">拖拽文件或点击上传</text>
+
+  <!-- 勾选与文件要求 -->
+  <rect x="830" y="263" width="10" height="10" rx="2" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <text x="846" y="272" class="font" font-size="9.5" fill="#64748b">非高风险自动安装</text>
+  <text x="830" y="290" class="font" font-size="9.5" font-weight="600" fill="#475569">文件要求</text>
+  <text x="830" y="303" class="font" font-size="9" fill="#64748b">• 文件夹或者 .zip 需要包含 SKILL.md 文件</text>
+
+  <!-- 选择 ZIP 文件按钮（红框高亮） -->
+  <rect x="828" y="311" width="106" height="24" rx="6" fill="#fef2f2" stroke="#dc2626" stroke-width="2"/>
+  <text x="881" y="327" text-anchor="middle" class="font" font-size="10.5" font-weight="700" fill="#dc2626">选择 ZIP 文件</text>
+  <text x="944" y="327" class="font" font-size="9.5" font-weight="600" fill="#dc2626">← 也可以点这里</text>
+
+  <!-- 底部提示条 -->
+  <rect x="36" y="390" width="1068" height="32" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="570" y="411" text-anchor="middle" class="font" font-size="12.5" fill="#1e40af">提示：不用解压，直接把下载好的 jianying-hybrid-mcp-skill-v0.2.0-bundle.zip 拖进虚线框或点「选择 ZIP 文件」即可。</text>
+</svg>

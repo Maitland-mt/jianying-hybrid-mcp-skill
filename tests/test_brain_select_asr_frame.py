@@ -769,6 +769,88 @@ class AsrBrainTests(unittest.TestCase):
             self.assertEqual(words[1]["start_sec"], 0.6)
             self.assertEqual(words[1]["end_sec"], 1.5)
 
+    def _run_cli(self, argv, fake_audio=None):
+        class FakeModel:
+            def transcribe(self, audio, **kwargs):
+                return (
+                    [
+                        {"start": 0.0, "end": 1.25, "text": "嗯，大家好"},
+                        {"start": 1.25, "end": 2.5, "text": "今天测试剪辑"},
+                    ],
+                    {"language": "zh"},
+                )
+
+        def fake_default_loader(model_name, *, device="cpu", compute_type="int8"):
+            return FakeModel()
+
+        audio = fake_audio if fake_audio is not None else np.ones(
+            asr.DEFAULT_SR // 2, dtype=np.float32
+        )
+        with mock.patch.object(asr, "decode_pcm", return_value=audio), mock.patch.object(
+            asr, "_default_model_loader", fake_default_loader
+        ), contextlib.redirect_stdout(io.StringIO()) as buf:
+            exit_code = asr.main(argv)
+        return exit_code, buf.getvalue()
+
+    def test_cli_main_out_writes_utf8_no_bom_json_nested_chinese_dir(self):
+        with tempfile.TemporaryDirectory(prefix="capcut_asr_out_") as tmp:
+            root = Path(tmp)
+            source = root / "中文素材" / "口播样本.wav"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"fake-audio")
+            cache_dir = root / "缓存目录"
+            out_path = root / "输出目录" / "嵌套子目录" / "转写结果.json"
+            self.assertFalse(out_path.parent.exists())
+
+            exit_code, stdout = self._run_cli(
+                ["--cache-dir", str(cache_dir), "--out", str(out_path), str(source)]
+            )
+
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(stdout, "")
+            self.assertTrue(out_path.is_file())
+            raw = out_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw)
+            text = raw.decode("utf-8")
+            self.assertIn("大家好", text)
+            payload = json.loads(text)
+            self.assertEqual(
+                [seg["text"] for seg in payload["segments"]],
+                ["大家好", "今天测试剪辑"],
+            )
+            self.assertEqual(payload["model"], "base")
+
+    def test_cli_main_without_out_keeps_stdout_modes(self):
+        with tempfile.TemporaryDirectory(prefix="capcut_asr_stdout_") as tmp:
+            root = Path(tmp)
+            source = root / "中文素材" / "口播样本.wav"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"fake-audio")
+            base_args = ["--cache-dir", str(root / "缓存目录"), str(source)]
+
+            code_json, out_json = self._run_cli(base_args + ["--json"])
+            self.assertEqual(code_json, 0)
+            payload = json.loads(out_json)
+            self.assertEqual(
+                [seg["text"] for seg in payload["segments"]],
+                ["大家好", "今天测试剪辑"],
+            )
+
+            code_plain, out_plain = self._run_cli(base_args + ["--plain"])
+            self.assertEqual(code_plain, 0)
+            self.assertEqual(out_plain.splitlines(), ["大家好", "今天测试剪辑"])
+
+            code_default, out_default = self._run_cli(base_args)
+            self.assertEqual(code_default, 0)
+            self.assertEqual(
+                out_default.splitlines(),
+                [
+                    "[00:00:00.000 --> 00:00:01.250] 大家好",
+                    "[00:00:01.250 --> 00:00:02.500] 今天测试剪辑",
+                ],
+            )
+
 
 # ---------------------------------------------------------------- frame.py
 

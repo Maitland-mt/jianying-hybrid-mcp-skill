@@ -451,19 +451,43 @@ class PolicyGuardTests(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# 3. 中文导演单 4 条强约束与大白话确认词
+# 3. 中文导演单 2 条强约束与大白话确认词
 # ---------------------------------------------------------------------------
 
 
 class DirectorPromptTests(unittest.TestCase):
-    def test_build_prompt_injects_all_four_clauses(self):
+    def test_build_prompt_injects_all_two_clauses(self):
         prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")
         self.assertEqual(policy.validate_director_prompt(prompt), [])
-        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 4)
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+        self.assertEqual(
+            {clause["key"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES},
+            {"no_auto_transition", "no_multi_round_self_check"},
+        )
         for clause in policy.DIRECTOR_IRONCLAD_CLAUSES:
             self.assertIn(clause["clause_text"], prompt)
             for keyword in clause["required_keywords"]:
                 self.assertIn(keyword, prompt)
+
+    def test_aesthetic_clauses_no_longer_required(self):
+        prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")
+        self.assertNotIn("top_safe_zone_title", prompt)
+        self.assertNotIn("clip_adjust_no_filter_layer", prompt)
+        self.assertEqual(policy.validate_director_prompt(prompt), [])
+        # 即使显式省略顶部安全区与滤镜层条款，也不再被判定缺少强约束
+        only_two = "\n".join(
+            clause["clause_text"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES
+        )
+        self.assertEqual(policy.validate_director_prompt(only_two), [])
+
+    def test_omitting_either_engineering_red_line_still_rejected(self):
+        prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")
+        for clause in policy.DIRECTOR_IRONCLAD_CLAUSES:
+            with self.subTest(clause=clause["key"]):
+                stripped = prompt.replace(clause["clause_text"], "")
+                missing = policy.validate_director_prompt(stripped)
+                self.assertTrue(missing)
+                self.assertTrue(any(clause["key"] in item for item in missing))
 
     def test_removing_each_clause_keyword_reports_exact_missing_clause(self):
         prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")

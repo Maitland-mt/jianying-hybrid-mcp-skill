@@ -491,7 +491,7 @@ def _build_video_segment(
         "track_attribute": 0,
         "track_render_index": track_render_index,
         "uniform_scale": {"on": True, "value": 1.0},
-        "visible": True,
+        "visible": bool(segment.get("visible", True)),
         "volume": volume,
     }
 
@@ -600,7 +600,7 @@ def _build_text_material_and_segment(
         "underline": False,
         "underline_offset": 0.22,
         "underline_width": 0.05,
-        "use_effect_default_color": True,
+        "use_effect_default_color": False,
         "words": {"end_time": [], "start_time": [], "text": []},
     }
     duration_us = int(subtitle["target_duration_us"])
@@ -726,7 +726,9 @@ def build_draft_content(
                     track_render_index=render_index,
                 )
             )
-        tracks.append(_make_empty_track("video", built_segments))
+        track_obj = _make_empty_track("video", built_segments)
+        track_obj["attribute"] = 0 if track.get("visible", True) else 2
+        tracks.append(track_obj)
 
     subtitles = normalized_plan.get("subtitles") or []
     if isinstance(subtitles, list) and len(subtitles) > 0:
@@ -797,6 +799,12 @@ def build_draft_content(
         "update_time": now_sec,
         "version": 360000,
     }
+    export_range = normalized_plan.get("export_range")
+    if isinstance(export_range, dict):
+        draft_content["config"]["export_range"] = {
+            "start": int(export_range["start_us"]),
+            "duration": int(export_range["duration_us"]),
+        }
     return draft_content, draft_id
 
 

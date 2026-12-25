@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="440" viewBox="0 0 960 440" role="img" aria-label="下载技能包两步操作示意图">
+  <title>下载剪映双引擎 AI 剪辑技能包两步点击示意图</title>
+  <defs>
+    <style>
+      .font { font-family: "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", "Segoe UI", Arial, sans-serif; }
+      .mono { font-family: "Consolas", "SFMono-Regular", Menlo, Monaco, monospace; }
+    </style>
+    <filter id="cardShadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="4" stdDeviation="8" flood-color="#0f172a" flood-opacity="0.06"/>
+    </filter>
+    <marker id="arrowHead" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0,1 L9,5 L0,9 Z" fill="#dc2626"/>
+    </marker>
+  </defs>
+
+  <!-- 浅色背景 -->
+  <rect x="0" y="0" width="960" height="440" rx="18" fill="#f8fafc"/>
+  <rect x="1" y="1" width="958" height="438" rx="17" fill="none" stroke="#e2e8f0" stroke-width="1.5"/>
+
+  <!-- 顶部标题 -->
+  <text x="36" y="46" class="font" font-size="20" font-weight="700" fill="#0f172a">下载技能包（2 步点击即可）</text>
+  <text x="36" y="70" class="font" font-size="13" fill="#64748b">示意图：无需下载源码，只需拿走右侧版本页里的 .zip 技能包</text>
+
+  <!-- 卡片 1：GitHub 仓库首页右侧 Releases -->
+  <g filter="url(#cardShadow)">
+    <rect x="36" y="96" width="414" height="278" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  </g>
+  <!-- 卡片 1 头部步骤标签 -->
+  <circle cx="64" cy="126" r="13" fill="#dc2626"/>
+  <text x="64" y="131" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#ffffff">1</text>
+  <text x="86" y="131" class="font" font-size="15" font-weight="700" fill="#0f172a">打开仓库首页，点右侧 Releases</text>
+
+  <!-- 模拟浏览器小窗口 1 -->
+  <rect x="54" y="150" width="378" height="202" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- 模拟顶栏 -->
+  <rect x="54" y="150" width="378" height="30" rx="10" fill="#eef2f6"/>
+  <rect x="54" y="170" width="378" height="10" fill="#eef2f6"/>
+  <circle cx="70" cy="165" r="4" fill="#fca5a5"/>
+  <circle cx="84" cy="165" r="4" fill="#fde68a"/>
+  <circle cx="98" cy="165" r="4" fill="#86efac"/>
+  <text x="116" y="169" class="mono" font-size="11" fill="#475569">jianying-hybrid-mcp-skill</text>
+
+  <!-- 左侧代码列表占位 -->
+  <rect x="68" y="196" width="206" height="140" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <rect x="82" y="212" width="120" height="10" rx="4" fill="#e2e8f0"/>
+  <rect x="82" y="232" width="166" height="8" rx="4" fill="#f1f5f9"/>
+  <rect x="82" y="250" width="148" height="8" rx="4" fill="#f1f5f9"/>
+  <rect x="82" y="268" width="174" height="8" rx="4" fill="#f1f5f9"/>
+  <rect x="82" y="286" width="132" height="8" rx="4" fill="#f1f5f9"/>
+  <text x="171" y="320" text-anchor="middle" class="font" font-size="11" fill="#94a3b8">不用点绿色的 Code 按钮</text>
+
+  <!-- 右侧栏占位 -->
+  <text x="290" y="208" class="font" font-size="11" font-weight="600" fill="#64748b">About</text>
+  <rect x="290" y="216" width="120" height="7" rx="3.5" fill="#e2e8f0"/>
+  <rect x="290" y="229" width="96" height="7" rx="3.5" fill="#f1f5f9"/>
+  <line x1="290" y1="248" x2="418" y2="248" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- 右侧 Releases 点击区域（红框高亮） -->
+  <rect x="286" y="256" width="136" height="62" rx="9" fill="#fef2f2" stroke="#dc2626" stroke-width="2.5"/>
+  <text x="298" y="278" class="font" font-size="13" font-weight="700" fill="#0f172a">Releases</text>
+  <rect x="298" y="288" width="52" height="20" rx="10" fill="#dcfce7" stroke="#22c55e" stroke-width="1"/>
+  <text x="324" y="302" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#15803d">v0.2.0</text>
+  <text x="357" y="302" class="font" font-size="11" font-weight="600" fill="#dc2626">点这里</text>
+
+  <!-- 箭头连接 1 -> 2 -->
+  <line x1="456" y1="235" x2="500" y2="235" stroke="#dc2626" stroke-width="3" marker-end="url(#arrowHead)"/>
+
+  <!-- 卡片 2：Releases 详情页下载 zip -->
+  <g filter="url(#cardShadow)">
+    <rect x="510" y="96" width="414" height="278" rx="14" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5"/>
+  </g>
+  <!-- 卡片 2 头部步骤标签 -->
+  <circle cx="538" cy="126" r="13" fill="#dc2626"/>
+  <text x="538" y="131" text-anchor="middle" class="font" font-size="14" font-weight="700" fill="#ffffff">2</text>
+  <text x="560" y="131" class="font" font-size="15" font-weight="700" fill="#0f172a">在 Assets 下点击下载 .zip 技能包</text>
+
+  <!-- 模拟浏览器小窗口 2 -->
+  <rect x="528" y="150" width="378" height="202" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <!-- 模拟顶栏 -->
+  <rect x="528" y="150" width="378" height="30" rx="10" fill="#eef2f6"/>
+  <rect x="528" y="170" width="378" height="10" fill="#eef2f6"/>
+  <text x="546" y="169" class="mono" font-size="11" fill="#475569">Releases  /  v0.2.0</text>
+  <rect x="668" y="156" width="52" height="18" rx="9" fill="#dcfce7" stroke="#22c55e" stroke-width="1"/>
+  <text x="694" y="169" text-anchor="middle" class="font" font-size="10" font-weight="700" fill="#15803d">Latest</text>
+
+  <!-- Assets 列表 -->
+  <text x="546" y="206" class="font" font-size="12" font-weight="700" fill="#334155">▾ Assets</text>
+
+  <!-- 主下载目标（红框高亮） -->
+  <rect x="542" y="218" width="350" height="52" rx="9" fill="#fef2f2" stroke="#dc2626" stroke-width="2.5"/>
+  <!-- 下载小图标 -->
+  <rect x="554" y="231" width="24" height="26" rx="4" fill="#fee2e2" stroke="#dc2626" stroke-width="1.2"/>
+  <path d="M566,237 L566,249 M561,245 L566,250 L571,245" fill="none" stroke="#dc2626" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="588" y="241" class="mono" font-size="12" font-weight="700" fill="#1d4ed8">jianying-hybrid-mcp-skill-</text>
+  <text x="588" y="259" class="mono" font-size="12" font-weight="700" fill="#1d4ed8">v0.2.0-bundle.zip</text>
+  <rect x="818" y="232" width="64" height="24" rx="12" fill="#dc2626"/>
+  <text x="850" y="248" text-anchor="middle" class="font" font-size="11" font-weight="700" fill="#ffffff">下载这个</text>
+
+  <!-- 其他灰掉的源码包行 -->
+  <rect x="542" y="280" width="350" height="28" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="558" y="298" class="mono" font-size="11" fill="#94a3b8">Source code (zip)</text>
+  <text x="880" y="298" text-anchor="end" class="font" font-size="10" fill="#94a3b8">不用下这个</text>
+
+  <rect x="542" y="314" width="350" height="28" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="558" y="332" class="mono" font-size="11" fill="#94a3b8">Source code (tar.gz)</text>
+  <text x="880" y="332" text-anchor="end" class="font" font-size="10" fill="#94a3b8">不用下这个</text>
+
+  <!-- 底部提示条 -->
+  <rect x="36" y="390" width="888" height="32" rx="8" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1"/>
+  <text x="480" y="411" text-anchor="middle" class="font" font-size="12.5" fill="#1e40af">提示：下载后无需解压，直接把这个 .zip 文件导入你的 AI 助手技能库即可开始使用。</text>
+</svg>

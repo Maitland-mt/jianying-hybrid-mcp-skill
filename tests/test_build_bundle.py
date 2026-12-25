@@ -41,17 +41,17 @@ def _rewrite_zip(
 class TestBundleMetadata(unittest.TestCase):
     def test_project_constants(self) -> None:
         self.assertEqual(bb.PROJECT_NAME, "jianying-hybrid-mcp-skill")
-        self.assertEqual(bb.PROJECT_VERSION, "0.1.0")
-        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.1.0-bundle.zip")
+        self.assertEqual(bb.PROJECT_VERSION, "0.2.0")
+        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.2.0-bundle.zip")
         self.assertEqual(bb.default_bundle_filename(), bb.DEFAULT_BUNDLE_FILENAME)
-        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.1.0-bundle.zip")
+        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.2.0-bundle.zip")
 
     def test_arg_parser_default_out(self) -> None:
         parser = bb.build_arg_parser()
         args = parser.parse_args([])
         self.assertEqual(args.out, bb.DEFAULT_BUNDLE_FILENAME)
         self.assertIn("jianying-hybrid-mcp-skill", parser.description or "")
-        self.assertIn("0.1.0", parser.description or "")
+        self.assertIn("0.2.0", parser.description or "")
 
 
 class TestShouldIncludeEntry(unittest.TestCase):
@@ -60,6 +60,8 @@ class TestShouldIncludeEntry(unittest.TestCase):
             "SKILL.md",
             "skills/EDITING_RULES.md",
             "skills/ENV_SETUP.md",
+            "skills/presets/short_news.md",
+            "skills/presets/default.md",
             "scripts/env_check.py",
             "scripts/brain/asr.py",
             "scripts/brain/frame.py",
@@ -153,6 +155,8 @@ class TestBuildAndVerifyBundle(unittest.TestCase):
             names = set(zf.namelist())
             self.assertIn("SKILL.md", names)
             self.assertIn("skills/ENV_SETUP.md", names)
+            self.assertIn("skills/presets/short_news.md", names)
+            self.assertIn("skills/presets/default.md", names)
             self.assertNotIn("README_TEST.md", names)
             self.assertNotIn("skills/SKILL.md", names)
             self.assertIn("tests/smoke_test.py", names)

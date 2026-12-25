@@ -863,8 +863,30 @@ def verify_generated_draft(
             )
         paired_tracks = min(len(draft_nonempty_tracks), len(plan_nonempty_tracks))
         for pair_index in range(paired_tracks):
-            draft_segments = draft_nonempty_tracks[pair_index].get("segments") or []
-            plan_segments = plan_nonempty_tracks[pair_index].get("segments") or []
+            draft_track = draft_nonempty_tracks[pair_index]
+            plan_track = plan_nonempty_tracks[pair_index]
+            expected_attribute = 0 if plan_track.get("visible", True) else 2
+            actual_attribute = draft_track.get("attribute")
+            if isinstance(actual_attribute, bool) or not isinstance(
+                actual_attribute, int
+            ):
+                errors.append(
+                    "第 {} 条非空视频轨的 attribute 必须是整数（当前值：{!r}）".format(
+                        pair_index + 1, actual_attribute
+                    )
+                )
+            elif actual_attribute != expected_attribute:
+                errors.append(
+                    "第 {} 条非空视频轨的 attribute={!r} 与计划 visible={!r} "
+                    "期望值 {} 不一致".format(
+                        pair_index + 1,
+                        actual_attribute,
+                        plan_track.get("visible", True),
+                        expected_attribute,
+                    )
+                )
+            draft_segments = draft_track.get("segments") or []
+            plan_segments = plan_track.get("segments") or []
             if len(draft_segments) != len(plan_segments):
                 errors.append(
                     "第 {} 条非空视频轨片段数不一致（草稿 {} 段，计划 {} 段）".format(
@@ -909,6 +931,18 @@ def verify_generated_draft(
                             plan_segment.get("volume"),
                         )
                     )
+                if "visible" in plan_segment:
+                    expected_visible = bool(plan_segment.get("visible"))
+                    actual_visible = draft_segment.get("visible")
+                    if (
+                        not isinstance(actual_visible, bool)
+                        or actual_visible != expected_visible
+                    ):
+                        errors.append(
+                            "{} 的 visible={!r} 与计划 visible={!r} 不一致".format(
+                                label, actual_visible, expected_visible
+                            )
+                        )
                 clip = draft_segment.get("clip")
                 if not isinstance(clip, dict):
                     errors.append("{} 缺少 clip 对象".format(label))
@@ -1028,5 +1062,33 @@ def verify_generated_draft(
                         label, text_value, plan_sub.get("text")
                     )
                 )
+
+        plan_export_range = normalized_plan.get("export_range")
+        if isinstance(plan_export_range, dict):
+            content_config = draft_content.get("config")
+            content_export_range = (
+                content_config.get("export_range")
+                if isinstance(content_config, dict)
+                else None
+            )
+            if not isinstance(content_export_range, dict):
+                errors.append("draft_content.config.export_range 缺少对象")
+            else:
+                expected_start = int(plan_export_range["start_us"])
+                expected_duration = int(plan_export_range["duration_us"])
+                if not _num_equal(content_export_range.get("start"), expected_start):
+                    errors.append(
+                        "config.export_range.start={!r} 与计划 export_range.start_us={!r} 不一致".format(
+                            content_export_range.get("start"), expected_start
+                        )
+                    )
+                if not _num_equal(
+                    content_export_range.get("duration"), expected_duration
+                ):
+                    errors.append(
+                        "config.export_range.duration={!r} 与计划 export_range.duration_us={!r} 不一致".format(
+                            content_export_range.get("duration"), expected_duration
+                        )
+                    )
 
     return errors

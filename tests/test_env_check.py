@@ -345,9 +345,18 @@ class TestPackageLock(unittest.TestCase):
 
     def test_real_repo_package_is_exact(self):
         res = ec.check_package_lock(REPO_ROOT)
-        self.assertEqual(res.status, ec.STATUS_OK)
         self.assertEqual(res.data["declared"], "0.8.118")
-        self.assertEqual(res.data["installed"], "0.8.118")
+        installed_pkg = (
+            REPO_ROOT / "node_modules" / "@capcut" / "jianying-mcp" / "package.json"
+        )
+        if installed_pkg.is_file():
+            self.assertEqual(res.status, ec.STATUS_OK)
+            self.assertEqual(res.data["installed"], "0.8.118")
+        else:
+            # 净室/未装依赖快照下允许 WARN，但仍须保持 package.json 精确锁 0.8.118
+            self.assertEqual(res.status, ec.STATUS_WARN)
+            self.assertTrue(res.code)
+            self.assertEqual(res.fix_guide, "skills/ENV_SETUP.md#package-lock")
 
 
 class TestRuntimeChecks(unittest.TestCase):

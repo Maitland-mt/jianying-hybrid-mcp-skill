@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import copy
+import io
 import json
 import os
 import sys
@@ -17,6 +19,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -630,6 +633,22 @@ class TestGuard3EditPlanValidator(unittest.TestCase):
             "subtitles": [],
         }
 
+    def _subtitle(self, **overrides: object) -> dict[str, object]:
+        subtitle: dict[str, object] = {
+            "text": "你好世界",
+            "target_start_us": 0,
+            "target_duration_us": 1_000_000,
+        }
+        subtitle.update(overrides)
+        return subtitle
+
+    def _long_plan(self, duration_us: int = 5_000_000) -> dict[str, object]:
+        plan = self._valid_plan()
+        plan["video_tracks"][0]["segments"] = [
+            self._segment(source_duration_us=duration_us)
+        ]
+        return plan
+
     def _validate(self, plan: dict[str, object]) -> pm.ValidationResult:
         return pm.validate_edit_plan(
             plan, media_prober=self.prober, base_dir=self.tmp
@@ -932,6 +951,532 @@ class TestGuard3EditPlanValidator(unittest.TestCase):
                 joined = "\n".join(result.errors)
                 self.assertIn(bad_key, joined)
                 self.assertIn(expected_hint, joined)
+
+    # ------------------------------------------------------------- V0.2-H2 字段
+
+    def test_subtitle_hex_colors_accept_valid_formats(self) -> None:
+        valid_colors = (
+            "#FFF",
+            "#fff",
+            "#FFFFFF",
+            "#ffffff",
+            "#aBcDeF",
+            "#000",
+            "#123456",
+        )
+        for field in ("text_color", "border_color"):
+            for color in valid_colors:
+                with self.subTest(field=field, color=color):
+                    plan = self._valid_plan()
+                    plan["subtitles"] = [self._subtitle(**{field: color})]
+                    result = self._validate(plan)
+                    self.assertTrue(result.ok, result.errors)
+                    assert result.normalized_plan is not None
+                    sub = result.normalized_plan["subtitles"][0]
+                    self.assertEqual(sub[field], color)
+
+    def test_subtitle_hex_colors_reject_invalid_formats(self) -> None:
+        bad_colors = (
+            "red",
+            "#12345",
+            "#GGGGGG",
+            "123456",
+            "",
+            "#12",
+            "#1234",
+            "#1234567",
+            "#12G",
+            None,
+            123,
+        )
+        for field in ("text_color", "border_color"):
+            for color in bad_colors:
+                with self.subTest(field=field, color=color):
+                    plan = self._valid_plan()
+                    plan["subtitles"] = [self._subtitle(**{field: color})]
+                    self._assert_invalid(plan)
+                    result = self._validate(plan)
+                    joined = "\n".join(result.errors)
+                    self.assertIn(field, joined)
+                    self.assertIn("十六进制颜色", joined)
+
+    def test_subtitle_unknown_keys_rejected_with_chinese_error(self) -> None:
+        for bad_key, bad_val in (
+            ("alignment", 1),
+            ("color", "#FFFFFF"),
+            ("mystery_option", "x"),
+        ):
+            with self.subTest(bad_key=bad_key):
+                self.assertNotIn(bad_key, pm.ALLOWED_SUBTITLE_KEYS)
+                plan = self._valid_plan()
+                plan["subtitles"] = [self._subtitle(**{bad_key: bad_val})]
+                self._assert_invalid(plan)
+                result = self._validate(plan)
+                joined = "\n".join(result.errors)
+                self.assertIn(bad_key, joined)
+                self.assertIn("未识别字段", joined)
+                self.assertIn("subtitles[0]", joined)
+
+    def test_segment_visible_optional_bool(self) -> None:
+        plan = self._valid_plan()
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        assert result.normalized_plan is not None
+        self.assertIs(
+            result.normalized_plan["video_tracks"][0]["segments"][0]["visible"],
+            True,
+        )
+
+        for value in (False, True):
+            with self.subTest(visible=value):
+                plan = self._valid_plan()
+                plan["video_tracks"][0]["segments"][0]["visible"] = value
+                result = self._validate(plan)
+                self.assertTrue(result.ok, result.errors)
+                assert result.normalized_plan is not None
+                self.assertIs(
+                    result.normalized_plan["video_tracks"][0]["segments"][0][
+                        "visible"
+                    ],
+                    value,
+                )
+
+        for bad_value in (0, 1, "false", None, []):
+            with self.subTest(bad_value=bad_value):
+                plan = self._valid_plan()
+                plan["video_tracks"][0]["segments"][0]["visible"] = bad_value
+                self._assert_invalid(plan)
+                result = self._validate(plan)
+                joined = "\n".join(result.errors)
+                self.assertIn("visible", joined)
+                self.assertIn("布尔值", joined)
+
+    def test_video_track_visible_optional_bool(self) -> None:
+        plan = self._valid_plan()
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        assert result.normalized_plan is not None
+        self.assertIs(result.normalized_plan["video_tracks"][0]["visible"], True)
+
+        for value in (False, True):
+            with self.subTest(visible=value):
+                plan = self._valid_plan()
+                plan["video_tracks"][0]["visible"] = value
+                result = self._validate(plan)
+                self.assertTrue(result.ok, result.errors)
+                assert result.normalized_plan is not None
+                self.assertIs(result.normalized_plan["video_tracks"][0]["visible"], value)
+
+        for bad_value in (0, 1, "false", None, {}):
+            with self.subTest(bad_value=bad_value):
+                plan = self._valid_plan()
+                plan["video_tracks"][0]["visible"] = bad_value
+                self._assert_invalid(plan)
+                result = self._validate(plan)
+                joined = "\n".join(result.errors)
+                self.assertIn("visible", joined)
+                self.assertIn("布尔值", joined)
+
+    def test_export_range_omitted_or_none_normalizes_to_none(self) -> None:
+        omitted = self._long_plan()
+        result = self._validate(omitted)
+        self.assertTrue(result.ok, result.errors)
+        assert result.normalized_plan is not None
+        self.assertIsNone(result.normalized_plan["export_range"])
+
+        explicit_none = self._long_plan()
+        explicit_none["export_range"] = None
+        result = self._validate(explicit_none)
+        self.assertTrue(result.ok, result.errors)
+        assert result.normalized_plan is not None
+        self.assertIsNone(result.normalized_plan["export_range"])
+
+    def test_export_range_sec_and_us_forms_normalized(self) -> None:
+        cases = (
+            (
+                {"start_sec": 1.0, "duration_sec": 2.0},
+                {"start_us": 1_000_000, "duration_us": 2_000_000},
+            ),
+            (
+                {"start_us": 500_000, "end_us": 2_500_000},
+                {"start_us": 500_000, "duration_us": 2_000_000},
+            ),
+            (
+                {"start_sec": 0.25, "end_sec": 1.75},
+                {"start_us": 250_000, "duration_us": 1_500_000},
+            ),
+        )
+        for export_range, expected in cases:
+            with self.subTest(export_range=export_range):
+                plan = self._long_plan()
+                plan["export_range"] = export_range
+                result = self._validate(plan)
+                self.assertTrue(result.ok, result.errors)
+                assert result.normalized_plan is not None
+                self.assertEqual(result.normalized_plan["export_range"], expected)
+                self.assertEqual(set(result.normalized_plan["export_range"]), {"start_us", "duration_us"})
+
+    def test_export_range_invalid_forms_rejected(self) -> None:
+        cases = (
+            ([], "必须是对象"),
+            ("bad", "必须是对象"),
+            (123, "必须是对象"),
+            (
+                {"start_us": 0, "duration_us": 1_000_000, "fps": 30},
+                "未识别字段",
+            ),
+            (
+                {"start_us": 0, "duration_us": 1_000_000, "end_us": 1_000_000},
+                "不能同时提供 duration 与 end",
+            ),
+            ({"start_us": 0}, "缺少 duration"),
+            ({"start_sec": 0.0}, "缺少 duration"),
+            ({"start_us": -1, "duration_us": 1_000_000}, "start 必须 >= 0"),
+            ({"start_sec": -0.5, "duration_sec": 1.0}, "start 必须 >= 0"),
+            ({"start_us": 0, "duration_us": 0}, "duration 必须 > 0"),
+            ({"start_us": 0, "duration_sec": -1.0}, "duration 必须 > 0"),
+            ({"start_us": 1_000_000, "end_us": 1_000_000}, "end 必须大于 start"),
+            ({"start_us": 2_000_000, "end_us": 1_000_000}, "end 必须大于 start"),
+            (
+                {"start_us": 4_500_000, "duration_us": 1_000_000},
+                "超出总时长",
+            ),
+            (
+                {"start_us": 4_500_000, "end_us": 6_000_000},
+                "超出总时长",
+            ),
+        )
+        for export_range, expected_hint in cases:
+            with self.subTest(export_range=export_range):
+                plan = self._long_plan()
+                plan["export_range"] = export_range
+                self._assert_invalid(plan)
+                result = self._validate(plan)
+                joined = "\n".join(result.errors)
+                self.assertIn("export_range", joined)
+                self.assertIn(expected_hint, joined)
+
+    # ------------------------------------------------------------- V0.2-P4 非阻塞提示
+
+    def _subtitle_warnings(self, result: pm.ValidationResult) -> list[str]:
+        return [w for w in result.warnings if "字幕样式" in w]
+
+    def _fps_warnings(self, result: pm.ValidationResult) -> list[str]:
+        return [w for w in result.warnings if "帧率模式" in w]
+
+    def _backup_warnings(self, result: pm.ValidationResult) -> list[str]:
+        return [w for w in result.warnings if "未检测到默认备选布局" in w]
+
+    def test_warning_subtitle_style_and_split(self) -> None:
+        cases = (
+            ("omit_both", {}),
+            ("omit_font_size", {"transform_y": -0.55}),
+            ("omit_transform_y", {"font_size": 10.0}),
+            (
+                "long_text",
+                {
+                    "text": "一二三四五六七八九十一二三四五",
+                    "font_size": 10.0,
+                    "transform_y": -0.55,
+                },
+            ),
+            (
+                "ascii_comma",
+                {"text": "你好,世界", "font_size": 10.0, "transform_y": -0.55},
+            ),
+            (
+                "chinese_comma",
+                {"text": "你好，世界", "font_size": 10.0, "transform_y": -0.55},
+            ),
+        )
+        for name, overrides in cases:
+            with self.subTest(case=name):
+                plan = self._valid_plan()
+                plan["subtitles"] = [self._subtitle(**overrides)]
+                result = self._validate(plan)
+                self.assertTrue(result.ok, result.errors)
+                self.assertEqual(len(self._subtitle_warnings(result)), 1)
+                self.assertIn("预设字幕默认值", self._subtitle_warnings(result)[0])
+
+    def test_warning_fps_mode_majority_high_fps(self) -> None:
+        self.infos["a.mp4"]["fps"] = 60.0
+        plan = self._valid_plan()
+        plan["fps"] = 30
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        fps_warnings = self._fps_warnings(result)
+        self.assertEqual(len(fps_warnings), 1)
+        self.assertIn("60fps", fps_warnings[0])
+
+        # 一半高帧率不构成“严格超过一半”，不应触发
+        plan_half = self._valid_plan()
+        plan_half["fps"] = 30
+        plan_half["video_tracks"][0]["segments"] = [
+            self._segment(
+                path="a.mp4",
+                source_start_us=0,
+                source_duration_us=1_000_000,
+                target_start_us=0,
+            ),
+            self._segment(
+                path="b.mp4",
+                source_start_us=0,
+                source_duration_us=1_000_000,
+                target_start_us=1_000_000,
+            ),
+        ]
+        half_result = self._validate(plan_half)
+        self.assertTrue(half_result.ok, half_result.errors)
+        self.assertEqual(self._fps_warnings(half_result), [])
+
+    def test_warning_backup_layout_absent(self) -> None:
+        result = self._validate(self._valid_plan())
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(len(self._backup_warnings(result)), 1)
+        self.assertIn("visible: false", self._backup_warnings(result)[0])
+
+        # 有 export_range 但右侧无备用片段，仍提示
+        plan = self._long_plan()
+        plan["export_range"] = {"start_us": 0, "duration_us": 2_000_000}
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(len(self._backup_warnings(result)), 1)
+
+        # 片段 visible=False 视为已具备备选布局
+        plan_hidden_seg = self._valid_plan()
+        plan_hidden_seg["video_tracks"][0]["segments"][0]["visible"] = False
+        result = self._validate(plan_hidden_seg)
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(self._backup_warnings(result), [])
+
+    def test_clean_plan_has_zero_warnings(self) -> None:
+        plan = self._valid_plan()
+        plan["fps"] = 30
+        plan["subtitles"] = [
+            self._subtitle(
+                text="今日要闻",
+                font_size=10.0,
+                transform_y=-0.55,
+            )
+        ]
+        plan["video_tracks"].append(
+            {
+                "name": "backup",
+                "is_overlay": True,
+                "visible": False,
+                "segments": [
+                    self._segment(
+                        path="b.mp4",
+                        source_start_us=0,
+                        source_duration_us=1_000_000,
+                        target_start_us=0,
+                    )
+                ],
+            }
+        )
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(result.warnings, [])
+
+    def test_clean_plan_post_export_range_clip_has_zero_warnings(self) -> None:
+        plan = self._valid_plan()
+        plan["fps"] = 30
+        plan["subtitles"] = []
+        plan["video_tracks"][0]["segments"] = [
+            self._segment(
+                path="a.mp4",
+                source_start_us=0,
+                source_duration_us=1_000_000,
+                target_start_us=0,
+            ),
+            self._segment(
+                path="a.mp4",
+                source_start_us=1_000_000,
+                source_duration_us=1_000_000,
+                target_start_us=2_000_000,
+            ),
+        ]
+        plan["export_range"] = {"start_us": 0, "duration_us": 1_000_000}
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        self.assertEqual(result.warnings, [])
+
+
+class TestCliValidateJsonContract(unittest.TestCase):
+    """cli.py validate --json 的 next_action 协议契约。"""
+
+    def setUp(self) -> None:
+        self._tmp_obj = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp_obj.cleanup)
+        self.tmp = Path(self._tmp_obj.name)
+        (self.tmp / "a.mp4").write_bytes(b"fake-a")
+
+    def prober(self, abs_path: str) -> dict[str, object]:
+        name = Path(abs_path).name
+        if name != "a.mp4":
+            raise guards.MediaProbeError("未配置模拟探测信息: {}".format(name))
+        return {
+            "duration_us": 10_000_000,
+            "width": 1920,
+            "height": 1080,
+            "fps": 30.0,
+            "has_audio": True,
+        }
+
+    def _plan(self) -> dict[str, object]:
+        return {
+            "schema_version": "1.0",
+            "draft_name": "cli契约草稿",
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 30,
+            "video_tracks": [
+                {
+                    "name": "main",
+                    "segments": [
+                        {
+                            "path": "a.mp4",
+                            "source_start_us": 0,
+                            "source_duration_us": 1_000_000,
+                            "target_start_us": 0,
+                        }
+                    ],
+                }
+            ],
+            "subtitles": [],
+        }
+
+    def _run_validate_json(self, plan: dict[str, object]) -> tuple[int, dict[str, object]]:
+        plan_path = self.tmp / "plan.json"
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(pm, "probe_media", side_effect=self.prober):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = cli.main(
+                    [
+                        "validate",
+                        str(plan_path),
+                        "--base-dir",
+                        str(self.tmp),
+                        "--json",
+                    ]
+                )
+        return code, json.loads(stdout.getvalue())
+
+    def test_valid_plan_json_ends_with_exact_next_action(self) -> None:
+        code, payload = self._run_validate_json(self._plan())
+        self.assertEqual(code, 0)
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(list(payload.keys())[-1], "next_action")
+        self.assertEqual(
+            payload["next_action"],
+            "STOP_IF_UNCONFIRMED: 若你尚未向用户展示确认卡并获明确同意，请立即停止调用工具、"
+            "发方案摘要等待确认；若用户在上一轮已明确确认本方案且本次校验 0 错误，"
+            "请直接执行 cli.py build，严禁重复要求确认。",
+        )
+        self.assertNotIn("STOP_TOOL_LOOP", payload["next_action"])
+
+    def test_invalid_plan_json_omits_next_action(self) -> None:
+        plan = self._plan()
+        plan["video_tracks"][0]["segments"][0]["path"] = "missing.mp4"
+        code, payload = self._run_validate_json(plan)
+        self.assertEqual(code, 1)
+        self.assertIs(payload["ok"], False)
+        self.assertNotIn("next_action", payload)
+        self.assertTrue(payload["errors"])
+
+    def test_build_json_includes_delivery_checklist(self) -> None:
+        plan_path = self.tmp / "build_plan.json"
+        plan_path.write_text(
+            json.dumps(self._plan(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "cli_build_out"
+        out_dir.mkdir()
+        root_dir = self.tmp / "cli_build_root"
+        root_dir.mkdir()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(pm, "probe_media", side_effect=self.prober):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = cli.main(
+                    [
+                        "build",
+                        str(plan_path),
+                        "--base-dir",
+                        str(self.tmp),
+                        "--output-parent",
+                        str(out_dir),
+                        "--draft-root",
+                        str(root_dir),
+                        "--json",
+                    ]
+                )
+        self.assertEqual(code, 0, stderr.getvalue())
+        payload = json.loads(stdout.getvalue())
+        self.assertIs(payload["ok"], True)
+        checklist = payload["delivery_checklist"]
+        self.assertIsInstance(checklist, list)
+        self.assertEqual(len(checklist), 3)
+        for item in checklist:
+            self.assertIsInstance(item, str)
+            self.assertTrue(item.strip())
+        self.assertIn("EV", checklist[0])
+        self.assertIn("帧", checklist[0])
+        self.assertIn("Engine 2", checklist[0])
+        self.assertIn("积分", checklist[0])
+        self.assertIn("转场", checklist[1])
+        self.assertIn("BGM", checklist[1])
+        self.assertIn("register", checklist[2])
+        self.assertIn("退出", checklist[2])
+        self.assertIn("同意", checklist[2])
+
+    def test_build_plain_text_includes_delivery_checklist(self) -> None:
+        plan_path = self.tmp / "build_plain_plan.json"
+        plan_path.write_text(
+            json.dumps(self._plan(), ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "cli_build_plain_out"
+        out_dir.mkdir()
+        root_dir = self.tmp / "cli_build_plain_root"
+        root_dir.mkdir()
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with mock.patch.object(pm, "probe_media", side_effect=self.prober):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = cli.main(
+                    [
+                        "build",
+                        str(plan_path),
+                        "--base-dir",
+                        str(self.tmp),
+                        "--output-parent",
+                        str(out_dir),
+                        "--draft-root",
+                        str(root_dir),
+                    ]
+                )
+        self.assertEqual(code, 0, stderr.getvalue())
+        output = stdout.getvalue()
+        self.assertIn("校验状态：", output)
+        self.assertIn("交付提醒（共 3 项）：", output)
+        for index, item in enumerate(cli.DELIVERY_CHECKLIST, start=1):
+            self.assertIn("{}. {}".format(index, item), output)
+        self.assertIn("EV", output)
+        self.assertIn("Engine 2", output)
+        self.assertIn("转场", output)
+        self.assertIn("BGM", output)
+        self.assertIn("register", output)
 
 
 if __name__ == "__main__":

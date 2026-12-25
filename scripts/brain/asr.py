@@ -13,7 +13,7 @@
 - faster-whisper 固定 cpu + int8，默认 HF_ENDPOINT=https://hf-mirror.com，
   支持注入 model_loader 以便离线单元测试；
 - CLI 支持 --model/--lang/--start/--end/--no-vad/--traditional/--keep-fillers/
-  --word-timestamps/--json/--plain/--force/--warmup。
+  --word-timestamps/--json/--plain/--force/--warmup/--out。
 """
 
 from __future__ import annotations
@@ -1096,6 +1096,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--force", action="store_true", help="强制忽略缓存重新推理")
     parser.add_argument("--warmup", action="store_true", help="预热模型（不传 source 则只预热）")
     parser.add_argument("--cache-dir", default=None, help="自定义缓存目录")
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="将转写结果写入指定 JSON 文件路径（UTF-8 无 BOM，自动创建父目录）",
+    )
     return parser
 
 
@@ -1134,7 +1139,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"错误：转写失败（{exc}）", file=sys.stderr)
         return 1
 
-    if args.json:
+    if args.out:
+        try:
+            _common.write_json(args.out, result)
+        except OSError as exc:
+            print(f"错误：写入结果文件失败（{exc}）", file=sys.stderr)
+            return 1
+    elif args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif args.plain:
         print("\n".join(seg["text"] for seg in result["segments"] if seg["text"]))

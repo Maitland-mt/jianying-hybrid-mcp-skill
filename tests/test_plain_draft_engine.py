@@ -774,6 +774,363 @@ class TestEngineCoreAndAntiRelink(_MediaFixtureMixin, unittest.TestCase):
         self.assertIn("verifier", message)
 
 
+class TestEngineV02H2Fields(_MediaFixtureMixin, unittest.TestCase):
+    """V0.2-H2 step1：字幕默认颜色、片段/轨道显隐与 export_range 落盘及校验。"""
+
+    def setUp(self) -> None:
+        self.setup_fixture()
+        self.add_media(
+            "clip.mp4",
+            duration_us=5_000_000,
+            width=1080,
+            height=1920,
+            has_audio=True,
+        )
+
+    def _plan(
+        self,
+        *,
+        tracks: list[dict[str, object]] | None = None,
+        subtitles: list[dict[str, object]] | None = None,
+        export_range: object = ...,
+        draft_name: str = "H2字段测试",
+    ) -> dict[str, object]:
+        if tracks is None:
+            tracks = [
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=5_000_000,
+                            target_start_us=0,
+                        )
+                    ],
+                }
+            ]
+        plan = make_plan(
+            tracks=tracks,
+            subtitles=subtitles,
+            draft_name=draft_name,
+            canvas=(1080, 1920),
+            fps=60,
+        )
+        if export_range is not ...:
+            plan["export_range"] = export_range
+        return plan
+
+    def test_use_effect_default_color_is_false(self) -> None:
+        plan = self._plan(
+            subtitles=[
+                {
+                    "text": "默认颜色标记",
+                    "target_start_us": 0,
+                    "target_duration_us": 1_000_000,
+                }
+            ],
+            draft_name="默认颜色标记测试",
+        )
+        result, _, _ = self.build_draft(plan, out_name="default_color")
+        self.assertTrue(result.verified)
+        draft_content = read_json_file(result.output_dir / "draft_content.json")
+        material = draft_content["materials"]["texts"][0]
+        self.assertIs(material["use_effect_default_color"], False)
+
+    def test_segment_visible_written_to_draft_content(self) -> None:
+        plan = self._plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                            visible=False,
+                        ),
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=1_000_000,
+                            source_duration_us=1_000_000,
+                            target_start_us=1_000_000,
+                        ),
+                    ],
+                }
+            ],
+            draft_name="片段显隐测试",
+        )
+        result, _, _ = self.build_draft(plan, out_name="segment_visible")
+        self.assertTrue(result.verified)
+        draft_content = read_json_file(result.output_dir / "draft_content.json")
+        video_track = [
+            track for track in draft_content["tracks"] if track["type"] == "video"
+        ][0]
+        segments = video_track["segments"]
+        self.assertIs(segments[0]["visible"], False)
+        self.assertIs(segments[1]["visible"], True)
+
+    def test_video_track_visible_writes_attribute_0_or_2(self) -> None:
+        plan = self._plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                        )
+                    ],
+                },
+                {
+                    "name": "hidden_overlay",
+                    "is_overlay": True,
+                    "visible": False,
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=1_000_000,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                        )
+                    ],
+                },
+            ],
+            draft_name="轨道显隐测试",
+        )
+        result, _, _ = self.build_draft(plan, out_name="track_visible")
+        self.assertTrue(result.verified)
+        draft_content = read_json_file(result.output_dir / "draft_content.json")
+        video_tracks = [
+            track for track in draft_content["tracks"] if track["type"] == "video"
+        ]
+        self.assertEqual(len(video_tracks), 2)
+        self.assertEqual(video_tracks[0]["attribute"], 0)
+        self.assertEqual(video_tracks[1]["attribute"], 2)
+        self.assertNotEqual(video_tracks[1]["attribute"], 1)
+
+    def test_export_range_written_to_config_in_us(self) -> None:
+        cases = (
+            (
+                "export_sec",
+                {"start_sec": 0.5, "duration_sec": 1.5},
+                {"start": 500_000, "duration": 1_500_000},
+            ),
+            (
+                "export_us",
+                {"start_us": 1_000_000, "end_us": 3_000_000},
+                {"start": 1_000_000, "duration": 2_000_000},
+            ),
+        )
+        for out_name, export_range, expected in cases:
+            with self.subTest(export_range=export_range):
+                plan = self._plan(
+                    export_range=export_range,
+                    draft_name="导出区间测试",
+                )
+                result, _, _ = self.build_draft(plan, out_name=out_name)
+                self.assertTrue(result.verified)
+                draft_content = read_json_file(
+                    result.output_dir / "draft_content.json"
+                )
+                actual = draft_content["config"]["export_range"]
+                self.assertEqual(actual, expected)
+                self.assertEqual(set(actual), {"start", "duration"})
+
+        for out_name, export_range in (
+            ("export_omitted", ...),
+            ("export_none", None),
+        ):
+            with self.subTest(export_range=export_range):
+                plan = self._plan(
+                    export_range=export_range,
+                    draft_name="无导出区间测试",
+                )
+                result, _, _ = self.build_draft(plan, out_name=out_name)
+                self.assertTrue(result.verified)
+                draft_content = read_json_file(
+                    result.output_dir / "draft_content.json"
+                )
+                self.assertNotIn("export_range", draft_content["config"])
+
+    def _build_h2_draft(self, case_name: str) -> tuple[
+        engine.DraftBuildResult,
+        dict[str, object],
+        dict[str, dict[str, object]],
+    ]:
+        plan = self._plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "visible": False,
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=5_000_000,
+                            target_start_us=0,
+                            visible=False,
+                        )
+                    ],
+                }
+            ],
+            export_range={"start_sec": 0.5, "duration_sec": 1.5},
+            draft_name="H2篡改检测",
+        )
+        normalized, media_info = pm.validate_or_raise(
+            plan, media_prober=self.prober, base_dir=self.tmp
+        )
+        result, _, _ = self.build_draft(plan, out_name=case_name)
+        self.assertTrue(result.verified)
+        errors = verifier.verify_generated_draft(
+            result.output_dir,
+            normalized_plan=normalized,
+            media_info=media_info,
+            expected_draft_name=result.draft_name,
+        )
+        self.assertEqual(errors, [])
+        return result, normalized, media_info
+
+    def test_verifier_catches_segment_visible_mismatch(self) -> None:
+        result, normalized, media_info = self._build_h2_draft("tamper_visible")
+        content_path = result.output_dir / "draft_content.json"
+        data = json.loads(content_path.read_text(encoding="utf-8"))
+        video_track = [
+            track for track in data["tracks"] if track["type"] == "video"
+        ][0]
+        video_track["segments"][0]["visible"] = True
+        guards.write_json(content_path, data)
+
+        errors = verifier.verify_generated_draft(
+            result.output_dir,
+            normalized_plan=normalized,
+            media_info=media_info,
+            expected_draft_name=result.draft_name,
+        )
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("visible" in message and "不一致" in message for message in errors),
+            "应精准报片段 visible 与计划不一致：{}".format(errors),
+        )
+
+    def test_verifier_catches_track_attribute_1_instead_of_2(self) -> None:
+        result, normalized, media_info = self._build_h2_draft("tamper_attribute")
+        content_path = result.output_dir / "draft_content.json"
+        data = json.loads(content_path.read_text(encoding="utf-8"))
+        video_track = [
+            track for track in data["tracks"] if track["type"] == "video"
+        ][0]
+        video_track["attribute"] = 1
+        guards.write_json(content_path, data)
+
+        errors = verifier.verify_generated_draft(
+            result.output_dir,
+            normalized_plan=normalized,
+            media_info=media_info,
+            expected_draft_name=result.draft_name,
+        )
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("attribute" in message and "期望值 2" in message for message in errors),
+            "应精准报轨道 attribute=1 与 visible=False 期望值 2 不一致：{}".format(
+                errors
+            ),
+        )
+
+    def test_verifier_catches_missing_and_mismatched_export_range(self) -> None:
+        result, normalized, media_info = self._build_h2_draft("tamper_missing_er")
+        content_path = result.output_dir / "draft_content.json"
+        data = json.loads(content_path.read_text(encoding="utf-8"))
+        del data["config"]["export_range"]
+        guards.write_json(content_path, data)
+
+        errors = verifier.verify_generated_draft(
+            result.output_dir,
+            normalized_plan=normalized,
+            media_info=media_info,
+            expected_draft_name=result.draft_name,
+        )
+        self.assertTrue(errors)
+        self.assertTrue(
+            any("export_range" in message and "缺少" in message for message in errors),
+            "应精准报 config.export_range 缺失：{}".format(errors),
+        )
+
+        for field, bad_value in (("start", 999_999), ("duration", 1)):
+            with self.subTest(field=field):
+                result, normalized, media_info = self._build_h2_draft(
+                    "tamper_er_{}".format(field)
+                )
+                content_path = result.output_dir / "draft_content.json"
+                data = json.loads(content_path.read_text(encoding="utf-8"))
+                data["config"]["export_range"][field] = bad_value
+                guards.write_json(content_path, data)
+
+                errors = verifier.verify_generated_draft(
+                    result.output_dir,
+                    normalized_plan=normalized,
+                    media_info=media_info,
+                    expected_draft_name=result.draft_name,
+                )
+                self.assertTrue(errors)
+                self.assertTrue(
+                    any(
+                        "config.export_range.{}".format(field) in message
+                        and "不一致" in message
+                        for message in errors
+                    ),
+                    "应精准报 config.export_range.{} 不一致：{}".format(
+                        field, errors
+                    ),
+                )
+
+    def test_backward_compatibility_without_visible_or_export_range(self) -> None:
+        plan = self._plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                        )
+                    ],
+                }
+            ],
+            draft_name="旧计划兼容测试",
+        )
+        self.assertNotIn("export_range", plan)
+        normalized, media_info = pm.validate_or_raise(
+            plan, media_prober=self.prober, base_dir=self.tmp
+        )
+        self.assertIs(normalized["video_tracks"][0]["visible"], True)
+        self.assertIs(normalized["video_tracks"][0]["segments"][0]["visible"], True)
+        self.assertIsNone(normalized["export_range"])
+
+        result, _, _ = self.build_draft(plan, out_name="backward_compat")
+        self.assertTrue(result.verified)
+        draft_content = read_json_file(result.output_dir / "draft_content.json")
+        video_track = [
+            track for track in draft_content["tracks"] if track["type"] == "video"
+        ][0]
+        self.assertEqual(video_track["attribute"], 0)
+        self.assertIs(video_track["segments"][0]["visible"], True)
+        self.assertNotIn("export_range", draft_content["config"])
+
+        errors = verifier.verify_generated_draft(
+            result.output_dir,
+            normalized_plan=normalized,
+            media_info=media_info,
+            expected_draft_name=result.draft_name,
+        )
+        self.assertEqual(errors, [])
+
+
 class TestVerifierTamperDetection(_MediaFixtureMixin, unittest.TestCase):
     """verifier.py 防拒连双 JSON 一致性篡改拦截。"""
 

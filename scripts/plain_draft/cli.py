@@ -2,10 +2,12 @@
 # -*- coding: utf-8 -*-
 """纯自研明文草稿引擎命令行入口（100% Python 标准库）。
 
-提供三个子命令：
+提供四个子命令：
 - validate：只读校验 edit_plan.json；
-- build：生成唯一明文草稿目录并写入 5 个标准文件；
-- inspect：只读判定草稿明文 / 加密 / 损坏 / 缺失状态（绝不解密）。
+- build：生成唯一明文草稿目录并写入 5 个标准文件（与 register 彻底解耦，绝不自动登记）；
+- inspect：只读判定草稿明文 / 加密 / 损坏 / 缺失状态（绝不解密）；
+- register：显式把已生成的明文草稿登记到剪映首页索引（须先彻底退出剪映主程序与托盘
+  并经用户明确同意后单独执行，与 build 彻底解耦）。
 
 设计红线：不提供任何 --force 或覆盖类参数；任何写操作只新建、不覆盖。
 """
@@ -22,6 +24,7 @@ try:
     from .guards import PlainDraftError, ensure_utf8_stdio, inspect_draft_state
     from .plan import PlanValidationError, validate_edit_plan
     from .engine import build_and_write_draft
+    from .register import register_draft_to_index
 except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
     _SCRIPTS_DIR = Path(__file__).resolve().parent.parent
     if str(_SCRIPTS_DIR) not in sys.path:
@@ -36,6 +39,7 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
         validate_edit_plan,
     )
     from plain_draft.engine import build_and_write_draft  # type: ignore
+    from plain_draft.register import register_draft_to_index  # type: ignore
 
 
 _STATE_LABELS = {
@@ -44,6 +48,15 @@ _STATE_LABELS = {
     "corrupted": "损坏草稿（内容无法解析或不完整）",
     "missing": "草稿缺失（找不到草稿目录或 draft_content.json）",
 }
+
+DELIVERY_CHECKLIST = [
+    "交付前请检查：主体曝光偏差超过 ±1 EV（附关键帧截图）或明显高频抖动"
+    "（附 4-6 帧连拍条）的片段，列出片段名与时间线秒数，"
+    "先询问用户再执行 Engine 2 调整曝光/防抖（可能消耗剪映积分）。",
+    "请在剪映中亲自目视与听感复核成片，并手动补充转场与 BGM。",
+    "若剪映首页未出现新草稿，请彻底退出剪映主程序与托盘，"
+    "并在获得用户明确同意后再运行 cli.py register。",
+]
 
 
 def _print_json(payload: Any) -> None:
@@ -96,6 +109,31 @@ def build_parser() -> argparse.ArgumentParser:
     inspect_parser.add_argument("draft_path", help="草稿目录或 draft_content.json 路径")
     inspect_parser.add_argument(
         "--json", action="store_true", help="以 UTF-8 JSON 输出判定结果"
+    )
+
+    register_parser = subparsers.add_parser(
+        "register",
+        help=(
+            "显式将明文草稿登记到剪映首页索引（须先彻底退出剪映主程序与托盘"
+            "并经用户明确同意后执行，与 build 彻底解耦）"
+        ),
+        description=(
+            "显式把已生成的明文草稿登记到剪映首页索引（root_meta_info.json）。"
+            "执行前必须彻底退出剪映主程序与系统托盘并经用户明确同意；"
+            "本子命令与 build 彻底解耦，build 绝不自动调用 register。"
+        ),
+    )
+    register_parser.add_argument("draft_dir", help="待登记的明文草稿目录")
+    register_parser.add_argument(
+        "--draft-root", default=None, help="剪映草稿根目录（默认自动探测）"
+    )
+    register_parser.add_argument(
+        "--index-path",
+        default=None,
+        help="显式指定 root_meta_info.json 路径（仅用于受控场景或测试）",
+    )
+    register_parser.add_argument(
+        "--json", action="store_true", help="以 UTF-8 JSON 输出登记结果"
     )
 
     return parser
@@ -157,14 +195,20 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         summary = _summarize_plan(None)
 
     if args.json:
-        _print_json(
-            {
-                "ok": ok,
-                "errors": errors,
-                "warnings": warnings,
-                "summary": summary,
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": ok,
+            "errors": errors,
+            "warnings": warnings,
+            "summary": summary,
+        }
+        if ok:
+            payload["next_action"] = (
+                "STOP_IF_UNCONFIRMED: 若你尚未向用户展示确认卡并获明确同意，"
+                "请立即停止调用工具、发方案摘要等待确认；"
+                "若用户在上一轮已明确确认本方案且本次校验 0 错误，"
+                "请直接执行 cli.py build，严禁重复要求确认。"
+            )
+        _print_json(payload)
         return 0 if ok else 1
 
     if ok:
@@ -246,6 +290,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
                 "unique_media_count": result.unique_media_count,
                 "verified": bool(result.verified),
                 "verification": verify_text,
+                "delivery_checklist": list(DELIVERY_CHECKLIST),
             }
         )
         return 0
@@ -261,6 +306,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
         )
     )
     print("校验状态：{}".format(verify_text))
+    print("交付提醒（共 {} 项）：".format(len(DELIVERY_CHECKLIST)))
+    for index, item in enumerate(DELIVERY_CHECKLIST, start=1):
+        print("  {}. {}".format(index, item))
     return 0
 
 
@@ -299,6 +347,55 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_register(args: argparse.Namespace) -> int:
+    try:
+        result = register_draft_to_index(
+            args.draft_dir,
+            draft_root=args.draft_root,
+            index_path=args.index_path,
+        )
+    except (PlainDraftError, OSError) as exc:
+        message = "登记草稿到剪映首页索引失败：{}".format(exc)
+        print(message, file=sys.stderr)
+        if args.json:
+            _print_json({"ok": False, "error": message})
+        return 1
+
+    backup_path = str(result.backup_path) if result.backup_path is not None else None
+
+    if args.json:
+        _print_json(
+            {
+                "ok": True,
+                "status": result.status,
+                "draft_id": result.draft_id,
+                "draft_name": result.draft_name,
+                "draft_dir": str(result.draft_dir),
+                "draft_root": str(result.draft_root),
+                "index_path": str(result.index_path),
+                "backup_path": backup_path,
+                "previous_count": result.previous_count,
+                "new_count": result.new_count,
+                "reason": result.reason,
+            }
+        )
+        return 0
+
+    print("草稿登记完成。")
+    print("状态：{}".format(result.status))
+    print("草稿名：{}".format(result.draft_name))
+    print("索引路径：{}".format(result.index_path))
+    if backup_path is not None:
+        print("备份路径：{}".format(backup_path))
+    print(
+        "条目数：登记前 {}，登记后 {}".format(
+            result.previous_count, result.new_count
+        )
+    )
+    print("说明：{}".format(result.reason))
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ensure_utf8_stdio()
     parser = build_parser()
@@ -309,6 +406,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_build(args)
     if args.command == "inspect":
         return _cmd_inspect(args)
+    if args.command == "register":
+        return _cmd_register(args)
     parser.print_usage(sys.stderr)
     return 2
 

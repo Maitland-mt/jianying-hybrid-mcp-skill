@@ -10,6 +10,7 @@ from dataclasses import dataclass
 import json
 import math
 import os
+import re
 from pathlib import Path
 import sys
 from typing import Any, Optional
@@ -73,8 +74,38 @@ ALLOWED_SEGMENT_KEYS = frozenset(
         "note",
         "bucket",
         "name",
+        "visible",
     }
 )
+
+ALLOWED_SUBTITLE_KEYS = frozenset(
+    {
+        "text",
+        "target_start_us",
+        "target_start_sec",
+        "target_duration_us",
+        "target_duration_sec",
+        "transform_x",
+        "transform_y",
+        "font_size",
+        "text_color",
+        "border_color",
+        "border_width",
+    }
+)
+
+ALLOWED_EXPORT_RANGE_KEYS = frozenset(
+    {
+        "start_us",
+        "start_sec",
+        "duration_us",
+        "duration_sec",
+        "end_us",
+        "end_sec",
+    }
+)
+
+_HEX_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 _COMMON_SEGMENT_KEY_TYPOS = {
     "gain_db": "volume_db",
@@ -476,6 +507,7 @@ def validate_edit_plan(
     tracks_raw = plan_doc.get("video_tracks")
     normalized_tracks: list[dict[str, Any]] = []
     total_end_us = 0
+    segment_fps_values: list[float] = []
     track_list_valid = isinstance(tracks_raw, list) and len(tracks_raw) > 0
     if not isinstance(tracks_raw, list):
         errors.append("video_tracks 必须是非空列表（list）")
@@ -510,6 +542,16 @@ def validate_edit_plan(
                     is_overlay = overlay_raw
             else:
                 is_overlay = track_index > 0
+
+            if "visible" in track_raw:
+                track_visible_raw = track_raw["visible"]
+                if not isinstance(track_visible_raw, bool):
+                    errors.append("{} 的 visible 必须是布尔值（bool）".format(track_label))
+                    track_visible = True
+                else:
+                    track_visible = track_visible_raw
+            else:
+                track_visible = True
 
             segments_raw = track_raw.get("segments", _MISSING)
             if segments_raw is _MISSING or not isinstance(segments_raw, list):
@@ -595,6 +637,9 @@ def validate_edit_plan(
                 media_info_dict: Optional[dict[str, Any]] = None
                 if probe_entry is not None and probe_entry["ok"]:
                     media_info_dict = probe_entry["info"]
+                    seg_fps = _finite_number(media_info_dict.get("fps"))
+                    if seg_fps is not None and seg_fps > 0:
+                        segment_fps_values.append(seg_fps)
                     media_duration_us = _positive_int_from_media(
                         media_info_dict.get("duration_us")
                     )
@@ -749,6 +794,18 @@ def validate_edit_plan(
                 else:
                     auto_fill = False
 
+                if "visible" in seg_raw:
+                    visible_raw = seg_raw["visible"]
+                    if not isinstance(visible_raw, bool):
+                        errors.append(
+                            "{} 的 visible 必须是布尔值（bool）".format(seg_label)
+                        )
+                        normalized_visible = True
+                    else:
+                        normalized_visible = visible_raw
+                else:
+                    normalized_visible = True
+
                 has_scale, scale_val = _optional_number(
                     seg_raw, "scale", seg_label, errors
                 )
@@ -868,6 +925,7 @@ def validate_edit_plan(
                         "transform_x": float(norm_tx),
                         "transform_y": float(norm_ty),
                         "role": role,
+                        "visible": normalized_visible,
                     }
                 )
 
@@ -882,6 +940,7 @@ def validate_edit_plan(
                 {
                     "name": track_name,
                     "is_overlay": is_overlay,
+                    "visible": track_visible,
                     "segments": normalized_segments,
                 }
             )
@@ -903,6 +962,16 @@ def validate_edit_plan(
         if not isinstance(sub_raw, dict):
             errors.append("{} 必须是对象（dict）".format(sub_label))
             continue
+
+        unknown_sub_keys = sorted(
+            key for key in sub_raw.keys() if key not in ALLOWED_SUBTITLE_KEYS
+        )
+        for bad_key in unknown_sub_keys:
+            errors.append(
+                "{} 包含未识别字段 {!r}（已拒绝静默忽略，请核对 edit_plan.json 字段名）".format(
+                    sub_label, bad_key
+                )
+            )
 
         text_raw = sub_raw.get("text")
         if not isinstance(text_raw, str) or not text_raw.strip():
@@ -975,15 +1044,27 @@ def validate_edit_plan(
         )
 
         text_color_raw = sub_raw.get("text_color", "#FFFFFF")
-        if not isinstance(text_color_raw, str) or not text_color_raw.strip():
-            errors.append("{} 的 text_color 必须是非空字符串".format(sub_label))
+        if not isinstance(text_color_raw, str) or not _HEX_COLOR_RE.match(
+            text_color_raw
+        ):
+            errors.append(
+                "{} 的 text_color 必须是 #RGB 或 #RRGGBB 十六进制颜色（当前值：{!r}）".format(
+                    sub_label, text_color_raw
+                )
+            )
             norm_text_color = "#FFFFFF"
         else:
             norm_text_color = text_color_raw
 
         border_color_raw = sub_raw.get("border_color", "#000000")
-        if not isinstance(border_color_raw, str) or not border_color_raw.strip():
-            errors.append("{} 的 border_color 必须是非空字符串".format(sub_label))
+        if not isinstance(border_color_raw, str) or not _HEX_COLOR_RE.match(
+            border_color_raw
+        ):
+            errors.append(
+                "{} 的 border_color 必须是 #RGB 或 #RRGGBB 十六进制颜色（当前值：{!r}）".format(
+                    sub_label, border_color_raw
+                )
+            )
             norm_border_color = "#000000"
         else:
             norm_border_color = border_color_raw
@@ -1044,6 +1125,100 @@ def validate_edit_plan(
     if total_end_us <= 0:
         errors.append("total_duration_us 必须 > 0（没有有效的视频片段或字幕时段）")
 
+    # export_range 可选导出区间
+    export_range_raw = plan_doc.get("export_range", _MISSING)
+    normalized_export_range: Optional[dict[str, int]] = None
+    if export_range_raw is not _MISSING and export_range_raw is not None:
+        if not isinstance(export_range_raw, dict):
+            errors.append("export_range 必须是对象（dict）或 null")
+        else:
+            er_label = "export_range"
+            for bad_key in sorted(
+                key
+                for key in export_range_raw.keys()
+                if key not in ALLOWED_EXPORT_RANGE_KEYS
+            ):
+                errors.append(
+                    "{} 包含未识别字段 {!r}（仅支持 start_us/start_sec、"
+                    "duration_us/duration_sec、end_us/end_sec）".format(
+                        er_label, bad_key
+                    )
+                )
+            er_start = _parse_time_field(
+                export_range_raw, "start", er_label, errors, required=True
+            )
+            has_dur = (
+                "duration_us" in export_range_raw
+                or "duration_sec" in export_range_raw
+            )
+            has_end = "end_us" in export_range_raw or "end_sec" in export_range_raw
+            er_dur = (
+                _parse_time_field(
+                    export_range_raw, "duration", er_label, errors, required=False
+                )
+                if has_dur
+                else None
+            )
+            er_end = (
+                _parse_time_field(
+                    export_range_raw, "end", er_label, errors, required=False
+                )
+                if has_end
+                else None
+            )
+            if has_dur and has_end:
+                errors.append(
+                    "export_range 不能同时提供 duration 与 end（请二选一，避免冲突）"
+                )
+            elif not has_dur and not has_end:
+                errors.append(
+                    "export_range 缺少 duration（duration_us/duration_sec）"
+                    "或 end（end_us/end_sec）"
+                )
+            if er_start is not None and er_start < 0:
+                errors.append(
+                    "export_range 的 start 必须 >= 0（当前值：{}）".format(er_start)
+                )
+            if er_dur is not None and er_dur <= 0:
+                errors.append(
+                    "export_range 的 duration 必须 > 0（当前值：{}）".format(er_dur)
+                )
+            if er_end is not None and er_start is not None and er_end <= er_start:
+                errors.append(
+                    "export_range 的 end 必须大于 start（end={}，start={}）".format(
+                        er_end, er_start
+                    )
+                )
+            resolved_duration: Optional[int] = None
+            if has_dur and not has_end and er_dur is not None and er_dur > 0:
+                resolved_duration = er_dur
+            elif (
+                has_end
+                and not has_dur
+                and er_end is not None
+                and er_start is not None
+                and er_end > er_start
+            ):
+                resolved_duration = er_end - er_start
+            if (
+                er_start is not None
+                and er_start >= 0
+                and resolved_duration is not None
+                and resolved_duration > 0
+            ):
+                if er_start + resolved_duration > total_end_us:
+                    errors.append(
+                        "export_range 超出总时长：start + duration = {}us "
+                        "超过 total_duration_us {}us".format(
+                            er_start + resolved_duration, total_end_us
+                        )
+                    )
+                else:
+                    normalized_export_range = {
+                        "start_us": int(er_start),
+                        "duration_us": int(resolved_duration),
+                    }
+
     if errors:
         return ValidationResult(
             ok=False,
@@ -1051,6 +1226,85 @@ def validate_edit_plan(
             warnings=warnings,
             normalized_plan=None,
             media_info=media_info,
+        )
+
+    # 3 条非阻塞启发式提示（仅在无硬错误时追加，不改变 ok=True）
+    # (a) 字幕样式/断行提示
+    if normalized_subtitles:
+        subtitle_style_risky = False
+        for sub_raw in subtitles_list:
+            if not isinstance(sub_raw, dict):
+                continue
+            if (
+                sub_raw.get("font_size") is None
+                or sub_raw.get("transform_y") is None
+            ):
+                subtitle_style_risky = True
+                break
+            raw_text = sub_raw.get("text")
+            if isinstance(raw_text, str):
+                stripped_text = raw_text.strip()
+                if (
+                    len(stripped_text) > 14
+                    or "," in stripped_text
+                    or "，" in stripped_text
+                ):
+                    subtitle_style_risky = True
+                    break
+        if subtitle_style_risky:
+            warnings.append(
+                "字幕样式/断行提示：检测到字幕未显式设置 font_size 或 transform_y、"
+                "单行超过 14 字或包含逗号，请核对预设字幕默认值"
+                "（横屏 6.0 / -0.78、竖屏 10.0 / -0.55、"
+                "短新闻单行 ≤12–13 字且去逗号）。"
+            )
+
+    # (b) FPS 模式提示
+    if (
+        segment_fps_values
+        and normalized_fps is not None
+        and normalized_fps <= 30.0
+    ):
+        high_fps_count = sum(1 for value in segment_fps_values if value >= 50.0)
+        if high_fps_count * 2 > len(segment_fps_values):
+            warnings.append(
+                "帧率模式提示：所选视频素材多数为高帧率（≥50fps），"
+                "但计划 fps={} 不高于 30，请确认是否将计划 fps 提升到与素材模式一致"
+                "（如 60fps）。".format(normalized_fps)
+            )
+
+    # (c) 默认备选布局提示
+    has_hidden_track = any(
+        track.get("visible") is False for track in normalized_tracks
+    )
+    all_segments: list[dict[str, Any]] = [
+        seg
+        for track in normalized_tracks
+        for seg in (track.get("segments") or [])
+        if isinstance(seg, dict)
+    ]
+    has_hidden_segment = any(
+        seg.get("visible") is False for seg in all_segments
+    )
+    backup_export_end_us: Optional[int] = None
+    if normalized_export_range is not None:
+        backup_export_end_us = (
+            normalized_export_range["start_us"]
+            + normalized_export_range["duration_us"]
+        )
+    has_post_export_clip = backup_export_end_us is not None and any(
+        isinstance(seg.get("target_start_us"), int)
+        and seg["target_start_us"] >= backup_export_end_us
+        for seg in all_segments
+    )
+    if (
+        not has_hidden_track
+        and not has_hidden_segment
+        and not has_post_export_clip
+    ):
+        warnings.append(
+            "未检测到默认备选布局：若用户未明确要求不要备选，请按默认规范补齐"
+            "同镜头闭眼备胎（visible: false）与主出点右侧备用池。"
         )
 
     normalized_plan: dict[str, Any] = {
@@ -1062,6 +1316,7 @@ def validate_edit_plan(
         "video_tracks": normalized_tracks,
         "subtitles": normalized_subtitles,
         "refinements": normalized_refinements,
+        "export_range": normalized_export_range,
     }
     return ValidationResult(
         ok=True,
@@ -1100,6 +1355,9 @@ __all__ = [
     "MIN_TRANSFORM",
     "MAX_TRANSFORM",
     "DEFAULT_SUBTITLE_TRANSFORM_Y",
+    "ALLOWED_SEGMENT_KEYS",
+    "ALLOWED_SUBTITLE_KEYS",
+    "ALLOWED_EXPORT_RANGE_KEYS",
     "PlanValidationError",
     "ValidationResult",
     "db_to_linear_volume",

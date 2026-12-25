@@ -192,24 +192,6 @@ DIRECTOR_IRONCLAD_CLAUSES = (
         "required_keywords": ("自动", "转场", "手动"),
     },
     {
-        "key": "top_safe_zone_title",
-        "title": "片头标题必须放在顶部安全区",
-        "clause_text": (
-            "如涉及片头或标题花字，必须放在画面顶部 10%～20% 留白安全区，"
-            "严禁遮挡人脸。"
-        ),
-        "required_keywords": ("片头", "标题", "顶部", "10%", "20%", "留白安全区", "人脸"),
-    },
-    {
-        "key": "clip_adjust_no_filter_layer",
-        "title": "调光调色仅改单素材调节滑块",
-        "clause_text": (
-            "如需调光调色，仅修改目标单素材右侧「调节」选项卡滑块，"
-            "严禁新建滤镜轨或调节层。"
-        ),
-        "required_keywords": ("调光调色", "调节", "单素材", "滤镜轨", "调节层"),
-    },
-    {
         "key": "no_multi_round_self_check",
         "title": "禁止多轮抽帧复核与反复自检",
         "clause_text": (
@@ -565,7 +547,7 @@ def sanitize_and_validate_arguments(
 
 
 def validate_director_prompt(prompt: str) -> list[str]:
-    """检查导演提示词是否完整包含全部 4 条强约束原文（杜绝否定句关键词绕过）。"""
+    """检查导演提示词是否完整包含全部 2 条强约束原文（杜绝否定句关键词绕过）。"""
     text = prompt if isinstance(prompt, str) else ""
     missing: list[str] = []
     for clause in DIRECTOR_IRONCLAD_CLAUSES:
@@ -590,7 +572,7 @@ def build_director_prompt(
     include_header: bool = True,
     extra_constraints: list[str] | None = None,
 ) -> str:
-    """将核心剪辑指令与 4 条导演强约束组装成最终提示词（<= 2999 字符）。"""
+    """将核心剪辑指令与 2 条导演强约束组装成最终提示词（<= 2999 字符）。"""
     if not isinstance(core_instructions, str) or not core_instructions.strip():
         raise PolicyViolationError("core_instructions 必须为非空字符串")
 
