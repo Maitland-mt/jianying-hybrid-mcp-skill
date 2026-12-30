@@ -133,6 +133,46 @@ def _is_attached_pic(stream: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_creation_time(
+    fmt: Optional[dict[str, Any]],
+    primary_video: Optional[dict[str, Any]],
+    primary_audio: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """按优先级读取素材拍摄/创建时间，去除首尾空白；缺失或空串返回 None。"""
+
+    def _lookup(tags: Any, keys: Sequence[str]) -> Optional[str]:
+        if not isinstance(tags, dict):
+            return None
+        normalized: dict[str, Any] = {}
+        for raw_key, raw_value in tags.items():
+            if isinstance(raw_key, str):
+                normalized.setdefault(raw_key.strip().lower(), raw_value)
+        for key in keys:
+            if key not in normalized:
+                continue
+            value = normalized[key]
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+        return None
+
+    fmt_tags = fmt.get("tags") if isinstance(fmt, dict) else None
+    result = _lookup(fmt_tags, ("creation_time",))
+    if result is not None:
+        return result
+    result = _lookup(fmt_tags, ("com.apple.quicktime.creationdate",))
+    if result is not None:
+        return result
+    for stream in (primary_video, primary_audio):
+        if isinstance(stream, dict):
+            result = _lookup(stream.get("tags"), ("creation_time",))
+            if result is not None:
+                return result
+    return None
+
+
 def _extract_rotation(stream: Optional[dict[str, Any]]) -> float:
     """从 side_data_list[].rotation 或 tags.rotate 读取原始旋转角（度）。"""
     if not isinstance(stream, dict):
@@ -270,11 +310,14 @@ def parse_probe_json(payload: dict[str, Any], path: Optional[PathLike] = None) -
         except OSError:
             size_bytes = None
 
+    creation_time = _extract_creation_time(fmt, primary_video, primary_audio)
+
     return {
         "path": str(path) if path is not None else "",
         "format_name": fmt.get("format_name"),
         "format_long_name": fmt.get("format_long_name"),
         "duration": duration,
+        "creation_time": creation_time,
         "size_bytes": size_bytes,
         "bit_rate": _to_int(fmt.get("bit_rate")),
         "nb_streams": len(streams),

@@ -33,6 +33,7 @@ __all__ = [
     "MAX_ADJUST_VALUE",
     "VISUAL_VERIFY_REMINDER",
     "ROUTE_3_PASTE_GUIDE",
+    "STABILIZE_DISABLED_MESSAGE",
     "BrollClipSpec",
     "RouteDecision",
     "run_clip_stabilization",
@@ -88,6 +89,13 @@ ROUTE_3_PASTE_GUIDE = (
     "第 3 步：切回原来的 A-roll 老草稿，把时间线播放头移到 00:00；"
     "第 4 步：在原有 A-roll 主轨上方新建或选中一条空轨道，按 Ctrl+V 粘贴；"
     "第 5 步：从头顺看一遍，确认每条 B-roll 时间码对齐后，手动补加段间转场与配乐。"
+)
+
+STABILIZE_DISABLED_MESSAGE = (
+    "已拦截防抖请求：剪映 12.1+ MCP 对自研明文草稿开启防抖会稳定触发 "
+    "video_stable matrix path escapes the draft root，v0.3.0 暂禁通过引擎 2 "
+    "下发防抖（引擎 2 仅保留单素材「调节」调光与 0 积分静默导出）。"
+    "请在剪映客户端右侧面板手动开启「防抖 → 推荐」，无需也无法通过本 CLI 下发。"
 )
 
 
@@ -230,35 +238,11 @@ def run_clip_stabilization(
     project_name: str | None = None,
     poll: bool = True,
 ) -> dict[str, Any]:
-    """只对单个指定片段开启剪映内置「防抖」功能。"""
-    pid = _require_nonempty_str(project_id, "project_id")
-    target_desc = _require_nonempty_str(clip_desc, "clip_desc")
-    level_text = _require_nonempty_str(level, "level")
-
-    core_instructions = (
-        "请只对下面这一个目标片段开启剪映内置「防抖」功能，防抖档位设置为"
-        f"「{level_text}」：{target_desc}。\n"
-        "仅对该单片段执行内置防抖，严禁改动、删除、裁剪或错位其他轨道和片段，"
-        "严禁顺带添加或修改滤镜、调色、转场、字幕、配乐等其他效果。"
-    )
-    director_prompt = policy.build_director_prompt(
-        core_instructions,
-        extra_constraints=extra_notes,
-    )
-
-    task_result = client.open_and_submit_task(
-        pid,
-        director_prompt,
-        detach_conversation=detach_conversation,
-        project_name=project_name,
-        poll=poll,
-        enforce_director_clauses=True,
-    )
-    return {
-        "task_result": task_result,
-        "director_prompt": director_prompt,
-        "visual_verify_reminder": VISUAL_VERIFY_REMINDER,
-    }
+    """v0.3.0 暂禁通过引擎 2 下发防抖：前置拦截并引导用户在剪映客户端手动开启。"""
+    # 保留原函数签名以兼容既有调用方；任何防抖请求都在接触 MCP 之前直接拦截。
+    del client, project_id, clip_desc, level, extra_notes
+    del detach_conversation, project_name, poll
+    raise policy.PolicyViolationError(STABILIZE_DISABLED_MESSAGE)
 
 
 def run_clip_color_adjust(

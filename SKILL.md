@@ -2,58 +2,56 @@
 name: capcut-dual-engine-editor
 display_name: 剪映双引擎剪辑助手
 display_name_en: JianYing Dual-Engine Editor
-version: 0.2.0
+version: 0.3.0
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
 category: design-media
-description: 面向 Windows 剪映专业版（Jianying Pro 11.9.1+，实测基线 12.0.0.15020）的合规双引擎剪映剪辑技能（MCP + 本地明文草稿）。支持口播粗剪、自动字幕、B-roll 叠轨、任意数量素材、手机竖拍 rotation 自动矫正、采访响度 dB 均衡与 safe_gain_db 防削波；采用「本地 0 积分大脑分析 + 引擎 1 纯自研 Python 标准库明文草稿首剪 + 引擎 2 官方 @capcut/jianying-mcp@0.8.118 精修与 0 积分导出 + 4 道工程护栏」架构。
+description: 面向 Windows 剪映专业版（Jianying Pro 11.9.1+，实测基线 12.1.0.15067）的合规双引擎剪映剪辑技能（MCP + 本地明文草稿）。支持口播粗剪、纯风景片、自动字幕、B-roll 叠轨、光流抖动与曝光检出、竖拍 rotation 矫正、采访响度均衡与 safe_gain_db 防削波；采用「本地 0 积分大脑 + 引擎 1 明文草稿首剪 + 引擎 2 @capcut/jianying-mcp@0.8.118 一行精修与 0 积分导出 + 4 道护栏」架构。
 allowed-tools: Bash,Read,Write,Edit,Glob,Grep
 ---
 
-# 剪映双引擎剪辑助手（v0.2.0）
+# 剪映双引擎剪辑助手（v0.3.0）
 
 > **使用前提**：**必须整仓拷贝**本仓库，所有命令均在 `SKILL.md` 所在目录（安装根目录）执行。
 > **MCP 安全红线**：**严禁注册进宿主 MCP 配置，只能通过 `scripts/mcp_adapter/` 调用。**
-> **强停顿红线**：除非用户首轮显式说“直接出稿/跳过确认”，展示任何确认卡后**必须立即结束本轮回复、停止一切工具调用**，严禁在同一轮调用 `cli.py build`。确认卡 ① 只审口播/文案骨架，**严禁在确认卡 ① 前提前跑 `validate` 或多轮重绘切点自检图**；任何阶段收到 `cli.py validate` 的 `STOP_IF_UNCONFIRMED` 时，若尚未确认须立即结束本轮回复、严禁顺手追加响度或重渲染自检循环，若用户已明确确认且 validate 为 0 错误则直接进入 `cli.py build`、严禁重复要求确认。
+> **强停顿红线**：除非用户首轮显式说“直接出稿/跳过确认”，展示任何确认卡后**必须立即结束本轮回复、停止一切工具调用**，严禁同轮调 `cli.py build`。确认卡 ① 只审口播/文案骨架，**严禁在确认卡 ① 前提前跑 `validate` 或多轮重绘切点自检图**；收到 `cli.py validate` 的 `STOP_IF_UNCONFIRMED` 时，若尚未确认须立即停步、严禁顺手追加响度或重渲染自检循环，若已明确确认且 validate 为 0 错误则直接进入 `cli.py build`、严禁重复要求确认。
 > **前台极简化**：确认卡**严禁暴露** `clipping_warning`、`safe_gain_db`、B-roll 秒数档、轨道号或重录筛选规则等底层技术细节；仅在实际触发防削波降增益时，在最终交付提醒用 1 句大白话告知。
 > **目标（模型主剪）**：依据用户简报与本地证据完成主选、入出点、顺序与构图，交付可顺看、保留原片拖动余量的首剪草稿。
 
 ---
 
 ## 一、开工体检与版本绊线
-
-1. 开工前先执行 `python scripts/env_check.py --json`；若退出码为 `0` 且无本次所需可选依赖的 `WARN`，直接跳过 `skills/ENV_SETUP.md` 进入分析剪辑；仅当退出码非 `0` 或缺少本次所需可选依赖时，再按 `fix_guide` 读取 [`skills/ENV_SETUP.md`](skills/ENV_SETUP.md) 对应条目补齐并重跑体检。
+1. 开工前先执行 `python scripts/env_check.py --json`；若退出码为 `0` 且无本次所需可选依赖的 `WARN`，直接跳过 `skills/ENV_SETUP.md`（视觉光流选片需 `opencv`/`numpy`；授权走引擎 2 一行 CLI 精修前须确认 `package_lock` 与 `bridge` 均非 `WARN`/`ERROR`）；仅当缺失或报错时，按 `fix_guide` 读取 [`skills/ENV_SETUP.md`](skills/ENV_SETUP.md) 补齐并重跑体检。
 2. **必做前置步（与 env_check.py 同级，严禁因顶层 SKILL.md 已加载而跳过）**：必须读取 [`skills/EDITING_RULES.md`](skills/EDITING_RULES.md) ＋ 按路由单读 1 份 `skills/presets/*.md`（默认 `short_news.md`），再进入选片与写计划。
-3. **版本升级绊线**：实测基线为剪映 **`12.0.0.15020`**。偏离基线时先跑 `python tests/smoke_test.py` 做**代码逻辑自检（模拟数据）**，再用 1 条真实素材建稿进剪映肉眼复核。
+3. **版本升级绊线**：实测基线为剪映 **`12.1.0.15067`**。偏离基线时先跑 `python tests/smoke_test.py` 做**代码逻辑自检（模拟数据）**，再用 1 条真实素材建稿进剪映肉眼复核。
 
 ---
 
 ## 二、只读勘察先行与确认状态机
-
-**严禁看画面反推议程顺序，严禁开工盲问六项简报。** 拿到素材后先秒跑 `env_check.py` + `media.py probe-dir`（大素材池 `>8` 条再跑 `overview` 快筛，0 积分只读）：
+**严禁看画面反推议程顺序，严禁开工盲问六项简报。** 拿到素材后先秒跑 `env_check.py` + `media.py probe-dir`（大素材池 `>8` 条再跑 `overview` 快筛并落盘轻量 `clip_manifest.json`，0 积分只读）：
 - **首轮信息不全** → 展示【开工卡】并立即停步；
-- **信息已齐** → 按形态硬分流跑只读大脑分析：**纯文字通稿 / 纯静音画面严禁运行 `asr.py` 与 `loudness.py`**；仅确认有采访/口播且需人声时，才只对带人声目标素材运行。有口播/文案停【确认卡 ①】，纯画面停精简合并确认卡；
-- **确认卡 ① 通过**（且未选“一步直接出完整稿”）→ 展示【确认卡 ②】并立即停步；收到明确确认后才执行 `cli.py build`。用户已明确回复确认后，validate 0 错误直接进入 `cli.py build`，严禁重复要求确认。
-- **受访者称呼规则**：已有姓名/身份直接用；未知时看抽帧按“衣着特征+称呼”标注（如「黄色上衣阿姨」），可推测角色时加括号（如「黄色上衣阿姨（村民）」），确认卡 ① 第 1、2 行统一沿用。
+- **信息已齐** → 按形态硬分流跑只读分析：**纯文字通稿 / 纯静音画面严禁运行 `asr.py` 与 `loudness.py`**；有口播/文案停【确认卡 ①】，纯画面（如 `scenic`）停精简合并确认卡；
+- **确认卡 ① 通过**（且未选“一步直接出完整稿”）→ 展示【确认卡 ②】并立即停步；收到明确确认后才执行 `cli.py build`。用户已确认且 validate 为 0 错误直接进入 `cli.py build`，严禁重复要求确认。
+- **受访者称呼规则**：已有姓名直接用；未知时按“衣着特征+称呼”标注（如「黄色上衣阿姨（村民）」），确认卡 ① 统一沿用。
 
 ### 三张极简确认卡正文
 
 ```text
-请简要描述需要剪辑的视频内容
+请简要描述需要剪辑的视频内容（可顺带备注拍摄机位/场次记忆）
 
 【开工卡】（回复"按默认"或直接改编号）
-1. 题材预设与时长：默认 short_news（30–60s，内容多可至 90s）｜可选 default
-2. 探测形态：共 X 条素材（含 Y 条人声采访 / 或无口播）→ 拟走[采访+画面] / [纯文字通稿配画面] / [纯画面]
-3. 开场与备选：默认活动主题画面开场｜备选素材布局[默认开，可回"不要备选"]
+1. 题材预设与时长：默认 short_news（30–60s，可至 90s）｜可选 scenic（纯风景）/ default
+2. 探测形态：共 X 条素材（含 Y 条人声采访 / 或无口播）→ 拟走[采访+画面] / [纯文字通稿] / [纯画面]
+3. 开场与备选：默认活动主题画面开场（风景片默认大景开场）｜备选布局[默认开，可回"不要备选"]
 4. 草稿保存位置：默认剪映草稿目录（如改过路径请直接贴出）
 
 【确认卡 ①：先定口播/文案骨架】（回复"确认"继续，或直接写改动）
+0. 核心主题/主角与开场顺序：<明确主角/主题，并亮明开场画面与段落推进顺序，如 亮相大景 → 动态行驶 → 露营生活>
 1. 时长与顺序：预计约 XX 秒｜黄色上衣阿姨（村民）讲完 → 红色外套先生（游客）讲完（纯文案则列段落顺序）
 2. 预计使用段落：
    [黄色上衣阿姨（村民），约 XX 秒]
-   ① ……（Xs）
-   ② ……（Xs）
-   （说明：总长 ≤90s 列逐句原话+预计秒数；>90s 长采访按话题分段列摘要；不打印规则括号，不单列重录行，后台默认优先选更顺畅的后录版）
+   ① ……（Xs）  ② ……（Xs）
+   （说明：总长 ≤90s 列逐句原话+秒数；>90s 长采访分段列摘要；不打印规则括号与重录行）
 3. 下一步方式：默认[再核对画面方案 → 一次出完整稿]｜可选[一步直接出完整稿（仅跳过卡②，仍保留备选）] / [先只建口播草稿（独立建画面稿可能消耗积分）]
 
 【确认卡 ②：再定画面与收尾】（回复"确认"立即生成剪映草稿，或直接写改动）
@@ -65,54 +63,51 @@ allowed-tools: Bash,Read,Write,Edit,Glob,Grep
 ---
 
 ## 三、通用规范与预设路由（按需单读 1 份）
-
-跨题材基本功、4 步选片漏斗、正式轨道与备选布局见 [`skills/EDITING_RULES.md`](skills/EDITING_RULES.md)。每次只读取 **1 份**对应预设：
+跨题材基本功、4 步选片漏斗、听觉节奏与备选布局见 [`skills/EDITING_RULES.md`](skills/EDITING_RULES.md)。每次只读取 **1 份**对应预设：
 
 | 预设 / 槽位 | 路径 / 状态 | 适用范围 |
 |---|---|---|
-| `short_news`（默认） | [`skills/presets/short_news.md`](skills/presets/short_news.md) | 短新闻 / 采访 + 画面 / 纯文字通稿配画面 |
-| `default`（兜底） | [`skills/presets/default.md`](skills/presets/default.md) | 非短新闻通用短视频 |
-| 活动花絮 | 预留槽位（待建） | 无 A-roll 空镜，节奏较短新闻稍快 |
-| 访谈 | 预留槽位（待建） | 长采访 A+B-roll |
-| Vlog / 风景片 | 预留槽位（待建） | 预留 |
+| `short_news`（默认） | [`skills/presets/short_news.md`](skills/presets/short_news.md) | 正式媒体短新闻 / 采访 + 画面 / 纯文字通稿配画面 |
+| `scenic` | [`skills/presets/scenic.md`](skills/presets/scenic.md) | 纯风景片 / 花海空镜 / 航拍 + 地面分块混剪 |
+| `default`（兜底） | [`skills/presets/default.md`](skills/presets/default.md) | 非短新闻/非风景通用短视频 |
+| 活动快剪 | 预留槽位（待建） | 商业活动快剪（与正式短新闻分家） |
+| 长访谈 | 预留槽位（待建） | 长采访 A+B-roll |
+| Vlog | 预留槽位（待建） | 预留 |
 | 探店打卡 | 预留槽位（待建） | 预留 |
 
 ---
 
 ## 四、双引擎分工与命令速查
-
 | 层级 | 模块 | 积分 | 职责 |
 |---|---|---|---|
-| **本地大脑** | `scripts/brain/` | 0 | `ffprobe/ffmpeg` 探测、接触表/帧条、废片打标、离线 ASR、响度 dB、按需人脸构图 |
-| **引擎 1** | `scripts/plain_draft/` | 0 | 新建首剪草稿：不限素材数、众数帧率、动态铺满、闭眼隐藏、`export_range` 导出选区、dB 与静音、单轨居中字幕 |
-| **引擎 2** | `scripts/mcp_adapter/` | 0～80 | 密文草稿精修与导出：单素材防抖、调光、花字/轻滤镜、少量老稿叠轨、0 积分静默 `export_video` |
+| **本地大脑** | `scripts/brain/` | 0 | `ffprobe/ffmpeg` 探测、接触表/帧条、纯 CPU 光流扫抖动/曝光、离线 ASR 谷底吸附、响度 dB、人脸构图 |
+| **引擎 1** | `scripts/plain_draft/` | 0 | 新建首剪草稿：不限素材数、众数帧率、动态铺满、轨/片段闭眼隐藏、`export_range`、dB 与静音、单轨字幕 |
+| **引擎 2** | `scripts/mcp_adapter/` | 0～38 | 官方 MCP 精修与导出：零历史单轮批量调光（约 24 分）、少量老稿叠轨、0 积分静默导出（防抖暂提示剪映手动开） |
 
 ### 1. 本地大脑（`scripts/brain/`）
-
 ```powershell
 python scripts/brain/media.py probe "<素材路径>" --out media_info.json
 python scripts/brain/media.py probe-dir "<素材目录>" --out media_dir.json --output-index media_index.json
-python scripts/brain/media.py overview "<素材目录>" "<总览输出目录>"   # >8 条素材优先快筛，禁自写抽图脚本
-python scripts/brain/media.py sheet "<素材路径>" sheet.jpg --count 6 --columns 3
-python scripts/brain/media.py strip "<素材路径>" strip.jpg --count 8
-python scripts/brain/loudness.py "<采访素材路径>" --interview --target-lufs -14.0 --out loudness.json
+python scripts/brain/media.py overview "<素材目录>" "<总览输出目录>"   # >8 条快筛后落 clip_manifest.json，禁自写抽图脚本
+python scripts/brain/motion.py scan-dir "<素材目录>" --skip-long-sec 180 --exclude "<采访原片>" --out motion_report.json   # 新建独立scratch禁复用旧缓存，禁逐条循环
+python scripts/brain/loudness.py --plan edit_plan.json --target-lufs -14.5 --out loudness.json   # 方案A分段测算；单条整片仍可用 <素材> --interview
+python scripts/brain/media.py sheet "<素材路径>" sheet.jpg --count 6 --columns 3; python scripts/brain/media.py strip "<素材路径>" strip.jpg --count 8
 python scripts/brain/select.py "<素材目录或单文件>" --output select_report.json   # 运动加 --trait is_action
-python scripts/brain/asr.py "<采访素材路径>" --model base --json   # 默认输出 stdout；可选 --out <path> 写入 JSON 文件
+python scripts/brain/asr.py "<采访素材路径>" --model base --snap-silence --json   # 默认输出 stdout；可选 --out <path> 写入 JSON 文件
 python scripts/brain/frame.py --media-index media_index.json --shots shots.json --canvas 1080x1920 --out framing.json
 ```
 
-> **按形态硬分流**：纯文字通稿 / 纯静音画面**严禁运行 `asr.py` 与 `loudness.py`**；大素材池（`>8` 条）优先 `probe-dir` + `overview` 视觉快筛，不强制先跑全量顺序 `select.py`，且严禁临场自写重复抽图/探测脚本。`frame.py` 仅在横转竖特写、主体偏边、多机位统一景别或前景遮挡时启用（`media_index.json` 含 `files`，`shots.json` 含 `shots`）。Windows Bash 下优先传正斜杠路径或直接传目录给 `probe-dir` / `overview`，避免反斜杠 UNC 通配符展开报错。
+> **按形态硬分流**：纯文字通稿/纯静音**严禁跑 `asr.py`/`loudness.py`**；大素材池（`>8` 条）先 `probe-dir`+`overview` 落 `clip_manifest.json`；**含视频画面模式（含 `default.md`/`scenic.md`）均须新建独立 `scratch` 跑 `motion.py scan-dir` 并在 `validate`/`build` 传 `--motion-report`**，禁仅凭 `overview` 盲填起止点。A-roll 工序：定刀口→`loudness.py --plan` 分段测算→回填 `safe_gain_db`→`validate`/`build` 传双报告。`frame.py` 仅特写/偏边/遮挡启用。Windows Bash 传正斜杠路径或目录。
 
 ### 2. 引擎 1：0 积分明文建稿（`scripts/plain_draft/`）
-
 ```powershell
-python scripts/plain_draft/cli.py validate edit_plan.json --json   # 通过后按回执 next_action 立即停步等确认
-python scripts/plain_draft/cli.py build edit_plan.json              # 默认草稿目录（支持 --draft-root "<自定义目录>"）
+python scripts/plain_draft/cli.py validate edit_plan.json --motion-report motion_report.json --loudness-report loudness.json --json   # 激活非阻塞防呆；通过后停步等确认
+python scripts/plain_draft/cli.py build edit_plan.json --motion-report motion_report.json --loudness-report loudness.json     # 默认草稿目录（支持 --draft-root）
 python scripts/plain_draft/cli.py register "<草稿目录路径>" --json  # 仅彻底退出剪映+托盘且经用户明确同意后显式执行
 python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只读头字节 { 与 Timelines/，绝不解密
 ```
 
-> **建稿纪律**：**禁止 Agent 自行加 `--no-verify`**；非默认 `--draft-root` 须先获确认。`validate` 严禁在确认卡 ① 前提前执行；回执含 `next_action: STOP_IF_UNCONFIRMED...` 时，若尚未确认须立即结束本轮回复、严禁顺手追加响度或重渲染自检循环，若用户已明确确认且 validate 为 0 错误则直接进入 `cli.py build`、严禁重复要求确认。`cli.py build` 严禁自动触碰 `root_meta_info.json`，绝不未经同意自动调用 `cli.py register`。
+> **建稿纪律**：**禁止 Agent 自行加 `--no-verify`**；非默认 `--draft-root` 须先获确认。`validate` 严禁在确认卡 ① 前提前执行；回执含 `STOP_IF_UNCONFIRMED` 时尚未确认须立即停步、严禁顺手追加响度或重渲染自检循环，已确认且 0 错误则直进 `cli.py build`。`cli.py build` 严禁自动触碰 `root_meta_info.json`，绝不未经同意自动调用 `cli.py register`。
 
 ```json
 {
@@ -121,6 +116,7 @@ python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只
   "canvas": { "width": 1080, "height": 1920, "ratio": "9:16" },
   "fps": 30,
   "export_range": { "start_sec": 0.0, "end_sec": 4.0 },
+  "subtitles_visible": true,
   "video_tracks": [
     {
       "name": "主轨",
@@ -146,16 +142,22 @@ python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只
 }
 ```
 
-> **响度与防削波**：后台优先填 `loudness.py` 的 `recommended_gain_db` 到 `volume_db`；若 `clipping_warning=true` 或真峰值余量不足，改填 `safe_gain_db`（`mute: true` 时自动归零；`subtitles[].transform_y` 默认 `-0.78`，预设可覆盖）。
+> **响度与防削波**：优先填 `loudness.py` 的 `recommended_gain_db` 到 `volume_db`；若 `clipping_warning=true` 或真峰值余量不足，改填 `safe_gain_db`（`mute: true` 时自动归零；`subtitles[].transform_y` 默认 `-0.78`，预设可覆盖；结构条整轨设 `subtitles_visible: false`）。
 
 ### 3. 引擎 2：官方 `@capcut/jianying-mcp@0.8.118` 适配器（`scripts/mcp_adapter/`）
 
 > **安全红线**：**严禁注册进宿主 MCP 配置，只能通过 `scripts/mcp_adapter/` 调用**（严禁在宿主 Agent 自己的 MCP 配置里直接注册 `@capcut/jianying-mcp`）。
 
-- 版本锁、工具屏蔽、串行排队、单批 `≤10` 与缓冲时长由 `scripts/mcp_adapter/policy.py` 硬拦；续剪先 `get_agent_sessions(resumeBoundSession=true)`；耗积分写入、切草稿或 `export_video`（0 积分）前必经用户大白话确认。
+- 授权前先确认 `package_lock` 与 `bridge` 均非 `WARN`/`ERROR`；主打**零历史单轮批量调光**（1–12 参数约 24 分、续聊约 38+ 分；剪映将「曝光」映射为「调节 → 光感 `light_sensation`」；防抖暂禁走 CLI，请提示剪映内手动开启）：
+
+```powershell
+python scripts/mcp_adapter/cli.py estimate --stabilize --adjust 3 --json
+python scripts/mcp_adapter/cli.py polish --project-name "<草稿名>" --spec-json polish_spec.json --dry-run
+# 获用户明确同意扣分后，再附 --confirm 执行；0 积分静默导出用 export 子命令
+```
 
 ```python
-# 前提：已在对话中获用户明确同意本次操作
+# 或以 SDK 方式调用（前提：已在对话中获用户明确同意本次操作）
 from scripts.mcp_adapter import ConfirmationDecision, JianyingMcpClient, StdioMcpTransport, run_clip_stabilization
 
 def on_confirm(req):
@@ -163,13 +165,11 @@ def on_confirm(req):
 
 with JianyingMcpClient(StdioMcpTransport(), confirmation_handler=on_confirm) as client:
     res = run_clip_stabilization(client, project_id="<projectId>", clip_desc="主轨 12.0s～15.0s（demo.mp4）", poll=True)
-    print(res["task_result"]["status"], res["visual_verify_reminder"])
 ```
 
 ---
 
-## 五、老 A-roll 密文稿追加 B-roll 双路线与 4 道护栏指针
-
+## 五、老 A-roll 密文稿追加 B-roll 双路线与 4 道护栏
 | 路线 | 条件 | 链路 | 成本 |
 |---|---|---|---|
 | **路线 1** | `≤10` 条、求省事 | 用户确认扣分 → `execute_broll_route_1()` 在上方新增静音 B-roll 轨（禁改前轨） | 约 50～80 积分 |
@@ -182,18 +182,17 @@ with JianyingMcpClient(StdioMcpTransport(), confirmation_handler=on_confirm) as 
 
 ---
 
-## 六、引擎 2 中文导演单硬红线（2 条，逐字内嵌）
-
-调用 `scripts.mcp_adapter.build_director_prompt()` 构造（`policy.py` 强检以下 2 条纯工程红线；调光与花字审美见 `skills/EDITING_RULES.md`）：
+## 六、引擎 2 中文导演单硬红线（3 条，逐字内嵌）
+调用 `scripts.mcp_adapter.build_director_prompt()` 构造（`policy.py` 强检以下 3 条纯工程红线）：
 
 > 1. 严禁自动添加任何段间转场；所有段间转场一律保持留空，由用户在剪映客户端中手动补加。
 > 2. 严禁多轮抽帧复核与反复自检，一次性精准执行完工；严禁改动、删除或错位已有前轨片段。
+> 3. 任一工具或片段执行报错时，立即中止该项并原样回报失败原因，严禁在同一任务内反复重试。
 
 ---
 
 ## 七、交付必发提醒
-
 1. **回剪映客户端肉眼与试听复核**：**绝不轻信任何 AI 视觉自检结果**，重点检查方向/选框、拖动余量、字幕、音量、闭眼备胎与导出选区。
 2. **新草稿登记指引**：若剪映首页未自动刷出新草稿，先彻底退出剪映主程序及托盘，经你明确同意后可运行 `cli.py register` 安全登记进列表（**严禁未经用户同意自动调用 `cli.py register`**）。
-3. **暗片 / 抖片带图接力提示**：若入选镜头存在**主体曝光偏差约 `±1 EV`**（仅看人脸/主体，或同场景跨镜跳差 `≥1 EV`）或**明显高频抖动**（区分正常匀速运镜与果冻废片），交付时列出「片段名 + 成片起止秒数 + 关键帧截图（曝光）/ 4–6 格局部帧条（抖动）」，询问是否授权走引擎 2 开启单素材「调节」或防抖（提醒可能消耗剪映积分）。当 `select.py` 标记 `unstable` 或主体曝光偏差约 `±1 EV` 时，必须附 4–6 格帧条（抖动）或关键帧截图（曝光）供用户决策，**不自行静默放过**。
-4. **手动补加段间转场与 BGM / 配乐**：请手动补加段间转场，并按节奏手动添加 BGM / 配乐（*仅实际触发防削波降增益时补 1 句*：部分受访者音量已保守调整以避免爆音，请在剪映内试听微调）。
+3. **暗片 / 抖片带图接力提示**：若存在**主体曝光偏差约 `±1 EV`**（或同场景跨镜跳差 `≥1 EV`），列「片段名 + 起止秒数 + 关键帧截图」询问授权跑 `scripts/mcp_adapter/cli.py polish` 单轮批量调光（约 24 分）；若命中**明显高频抖动**（`select.py` `unstable` 或 `motion.py` `needs_stabilize`），附 4–6 格帧条提示在剪映右侧面板手动开「防抖 → 推荐」，**不自行静默放过**。
+4. **手动补加段间转场与 BGM / 配乐**：请手动补加段间转场，并按节奏手动添加 BGM / 配乐（*实际触发防削波时补 1 句*：部分受访者音量已保守调整以避免爆音，请在剪映内试听微调）。

@@ -20,9 +20,10 @@
 from __future__ import annotations
 
 import json
+import math
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
@@ -186,6 +187,7 @@ class DraftBuildResult:
     fps: float
     unique_media_count: int
     verified: bool
+    pending_refinements: list[dict[str, Any]] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------- 纯构造辅助
@@ -651,7 +653,7 @@ def _build_text_material_and_segment(
         "track_attribute": 0,
         "track_render_index": track_render_index,
         "uniform_scale": {"on": True, "value": 1.0},
-        "visible": True,
+        "visible": bool(subtitle.get("visible", True)),
         "volume": 1.0,
     }
     return material, segment
@@ -745,7 +747,11 @@ def build_draft_content(
             materials["texts"].append(material)
             text_segments.append(segment)
         if text_segments:
-            tracks.append(_make_empty_track("text", text_segments))
+            text_track = _make_empty_track("text", text_segments)
+            text_track["attribute"] = (
+                0 if normalized_plan.get("subtitles_visible", True) else 2
+            )
+            tracks.append(text_track)
 
     canvas = normalized_plan.get("canvas") or {}
     draft_content = {
@@ -1016,6 +1022,99 @@ def _collect_verifier_errors(result: Any) -> list[str]:
         return [str(errors)]
 
 
+def _is_nonempty_alert(value: Any) -> bool:
+    """判断 exposure_alert 是否为非空/非 false 的命中值。"""
+    if value is None or value is False:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return False
+        return value != 0
+    if isinstance(value, (list, dict)):
+        return len(value) > 0
+    return bool(value)
+
+
+def _safe_finite_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def collect_pending_refinements(
+    normalized_plan: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """汇总需要用户授权后进入引擎 2 精修的片段清单。"""
+    pending: list[dict[str, Any]] = []
+    tracks = normalized_plan.get("video_tracks")
+    if not isinstance(tracks, list):
+        return pending
+    for track_index, track in enumerate(tracks):
+        if not isinstance(track, dict):
+            continue
+        track_name = track.get("name")
+        if not isinstance(track_name, str) or not track_name.strip():
+            track_name = (
+                "main" if track_index == 0 else "overlay_{}".format(track_index)
+            )
+        segments = track.get("segments")
+        if not isinstance(segments, list):
+            continue
+        for seg_index, segment in enumerate(segments):
+            if not isinstance(segment, dict):
+                continue
+            reasons: list[str] = []
+            if segment.get("needs_stabilize") is True:
+                reasons.append("needs_stabilize: 疑似高频抖动，建议引擎 2 防抖精修")
+            if _is_nonempty_alert(segment.get("exposure_alert")):
+                reasons.append(
+                    "exposure_alert={!r}: 命中曝光告警".format(
+                        segment.get("exposure_alert")
+                    )
+                )
+            delta_ev = _safe_finite_float(segment.get("exposure_delta_ev"))
+            if delta_ev is not None and abs(delta_ev) >= 0.6:
+                reasons.append(
+                    "exposure_delta_ev={}: 曝光偏差超过 ±0.6EV".format(delta_ev)
+                )
+            exposure_ev = _safe_finite_float(segment.get("exposure_ev"))
+            if exposure_ev is not None and abs(exposure_ev) >= 1.0:
+                reasons.append(
+                    "exposure_ev={}: 曝光偏差超过 ±1EV".format(exposure_ev)
+                )
+            if not reasons:
+                continue
+            raw_name = segment.get("name")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                abs_path = segment.get("abs_path")
+                raw_name = Path(str(abs_path)).name if abs_path else ""
+            raw_start = segment.get("target_start_us")
+            if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool):
+                start_sec = round(float(raw_start) / 1000000.0, 3)
+            else:
+                start_sec = 0.0
+            pending.append(
+                {
+                    "track": track_name,
+                    "segment_index": seg_index,
+                    "name": raw_name,
+                    "target_start_sec": start_sec,
+                    "reasons": reasons,
+                }
+            )
+    return pending
+
+
 def build_and_write_draft(
     plan: Any,
     *,
@@ -1138,4 +1237,5 @@ def build_and_write_draft(
         fps=float(normalized_plan["fps"]),
         unique_media_count=len(local_material_ids),
         verified=verified,
+        pending_refinements=collect_pending_refinements(normalized_plan),
     )

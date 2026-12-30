@@ -22,7 +22,14 @@ from typing import Any, Optional
 
 try:
     from .guards import PlainDraftError, ensure_utf8_stdio, inspect_draft_state
-    from .plan import PlanValidationError, validate_edit_plan
+    from .plan import (
+        PlanValidationError,
+        extract_motion_records,
+        find_motion_record,
+        load_edit_plan,
+        resolve_report_documents,
+        validate_edit_plan,
+    )
     from .engine import build_and_write_draft
     from .register import register_draft_to_index
 except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
@@ -36,6 +43,10 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
     )
     from plain_draft.plan import (  # type: ignore
         PlanValidationError,
+        extract_motion_records,
+        find_motion_record,
+        load_edit_plan,
+        resolve_report_documents,
         validate_edit_plan,
     )
     from plain_draft.engine import build_and_write_draft  # type: ignore
@@ -49,10 +60,23 @@ _STATE_LABELS = {
     "missing": "草稿缺失（找不到草稿目录或 draft_content.json）",
 }
 
+STABILIZE_MANUAL_GUIDANCE = (
+    "命中 needs_stabilize（疑似高频抖动）：请附局部帧条（4-6 帧连拍）交用户在"
+    "剪映客户端右侧面板手动开启「防抖 → 推荐」；v0.3.0 不在 CLI 侧下发防抖。"
+)
+EXPOSURE_ENGINE2_GUIDANCE = (
+    "命中曝光待调候选：请附关键帧截图询问用户是否授权走引擎 2 一行 CLI 调光"
+    "（python scripts/mcp_adapter/cli.py polish --clip-desc <片段> "
+    "--adjust 光感=<数值> --confirm，可能消耗剪映积分）。"
+)
+
 DELIVERY_CHECKLIST = [
-    "交付前请检查：主体曝光偏差超过 ±1 EV（附关键帧截图）或明显高频抖动"
-    "（附 4-6 帧连拍条）的片段，列出片段名与时间线秒数，"
-    "先询问用户再执行 Engine 2 调整曝光/防抖（可能消耗剪映积分）。",
+    "交付前请检查：① 命中 needs_stabilize 的明显高频抖动片段，列出片段名与时间线秒数"
+    "并附局部帧条（4-6 帧连拍），交用户在剪映客户端右侧面板手动开启「防抖 → 推荐」"
+    "（v0.3.0 暂禁通过引擎 2 下发防抖）；② 仅命中曝光待调候选"
+    "（同场跳差 ≥0.5-0.7 EV 或单镜绝对 ≥1.0 EV）的片段，附关键帧截图询问用户"
+    "是否授权走 Engine 2 一行 CLI 调光（python scripts/mcp_adapter/cli.py polish，"
+    "可能消耗剪映积分）。",
     "请在剪映中亲自目视与听感复核成片，并手动补充转场与 BGM。",
     "若剪映首页未出现新草稿，请彻底退出剪映主程序与托盘，"
     "并在获得用户明确同意后再运行 cli.py register。",
@@ -78,6 +102,16 @@ def build_parser() -> argparse.ArgumentParser:
     validate_parser.add_argument("plan_json", help="edit_plan.json 文件路径")
     validate_parser.add_argument("--base-dir", default=None, help="素材相对路径的基准目录")
     validate_parser.add_argument(
+        "--motion-report",
+        default=None,
+        help="关联的 motion.py scan / scan-dir JSON 报告路径（可选，仅非阻塞提示）",
+    )
+    validate_parser.add_argument(
+        "--loudness-report",
+        default=None,
+        help="关联的 loudness.py JSON 报告路径（可选，仅非阻塞提示）",
+    )
+    validate_parser.add_argument(
         "--json", action="store_true", help="以 UTF-8 JSON 输出校验结果"
     )
 
@@ -94,6 +128,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--output-parent", default=None, help="新草稿目录的父目录（默认与草稿根目录一致）"
     )
     build_parser.add_argument("--base-dir", default=None, help="素材相对路径的基准目录")
+    build_parser.add_argument(
+        "--motion-report",
+        default=None,
+        help="关联的 motion.py scan / scan-dir JSON 报告路径（可选，仅用于回执提示）",
+    )
+    build_parser.add_argument(
+        "--loudness-report",
+        default=None,
+        help="关联的 loudness.py JSON 报告路径（可选，仅用于回执提示）",
+    )
     build_parser.add_argument(
         "--no-verify", action="store_true", help="跳过生成后的草稿自校验"
     )
@@ -139,6 +183,66 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _normalize_pending_refinements(
+    pending: Any,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """按 needs_stabilize 与曝光待调候选分流待精修片段并统一中文口径。"""
+    normalized: list[dict[str, Any]] = []
+    stabilize_items: list[dict[str, Any]] = []
+    exposure_items: list[dict[str, Any]] = []
+    if not isinstance(pending, (list, tuple)):
+        return normalized, stabilize_items, exposure_items
+    for raw_item in pending:
+        if not isinstance(raw_item, dict):
+            continue
+        item = dict(raw_item)
+        has_stabilize = False
+        has_exposure = False
+        has_backlit = False
+        reasons: list[str] = []
+        raw_reasons = item.get("reasons")
+        if isinstance(raw_reasons, (list, tuple)):
+            for reason in raw_reasons:
+                text = str(reason)
+                lowered = text.lower()
+                if "needs_stabilize" in text:
+                    has_stabilize = True
+                    reasons.append(
+                        "needs_stabilize: 疑似高频抖动，请在剪映客户端右侧面板"
+                        "手动开启「防抖 → 推荐」（v0.3.0 不在 CLI 侧下发防抖）"
+                    )
+                else:
+                    if (
+                        "exposure" in lowered
+                        or "backlit" in lowered
+                        or "背光" in text
+                    ):
+                        has_exposure = True
+                    if "backlit" in lowered or "背光" in text:
+                        has_backlit = True
+                    reasons.append(text)
+        item["reasons"] = reasons
+        item["needs_stabilize"] = has_stabilize
+        item["needs_exposure_adjust"] = has_exposure
+        hints: list[str] = []
+        if has_stabilize:
+            hints.append(
+                "附局部帧条（4-6 帧连拍）交用户在剪映客户端右侧面板手动开启「防抖 → 推荐」"
+            )
+        if has_exposure:
+            hints.append("附关键帧截图询问用户是否授权走引擎 2 一行 CLI 调光")
+        if has_backlit:
+            hints.append("背光黑主体优先调阴影/光感，避免拉爆亮屏")
+        if hints:
+            item["action_hint"] = "；".join(hints)
+        normalized.append(item)
+        if has_stabilize:
+            stabilize_items.append(item)
+        if has_exposure:
+            exposure_items.append(item)
+    return normalized, stabilize_items, exposure_items
+
+
 def _summarize_plan(validation: Any) -> dict[str, Any]:
     summary: dict[str, Any] = {
         "draft_name": None,
@@ -173,9 +277,201 @@ def _summarize_plan(validation: Any) -> dict[str, Any]:
     return summary
 
 
+BACKLIT_EXPOSURE_REASON = (
+    "backlit_underexposed: 背光黑主体，属曝光待调候选；"
+    "优先调阴影/光感，避免拉爆亮屏"
+)
+_BACKUP_ROLE_KEYS = frozenset({"backup_pool", "backup", "备用", "备选"})
+
+
+def _raw_segment_target_start_sec(seg: dict[str, Any]) -> float:
+    raw_us = seg.get("target_start_us")
+    if isinstance(raw_us, int) and not isinstance(raw_us, bool):
+        return round(raw_us / 1000000.0, 3)
+    for key in ("target_start_sec", "target_start"):
+        raw = seg.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            try:
+                return round(float(raw), 3)
+            except (OverflowError, ValueError):
+                continue
+    return 0.0
+
+
+def _collect_backlit_refinements(
+    plan_doc: Any,
+    motion_doc: Any,
+    pending_refinements: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """把片段或关联 motion 报告命中的背光黑主体并入曝光待调候选。"""
+    records = extract_motion_records(motion_doc)
+    pending = [dict(item) for item in pending_refinements if isinstance(item, dict)]
+    if not isinstance(plan_doc, dict):
+        return pending
+    tracks = plan_doc.get("video_tracks")
+    if not isinstance(tracks, list):
+        return pending
+    for track_index, track in enumerate(tracks):
+        if not isinstance(track, dict):
+            continue
+        raw_track_name = track.get("name")
+        if isinstance(raw_track_name, str) and raw_track_name.strip():
+            track_name = raw_track_name
+        else:
+            track_name = "main" if track_index == 0 else "overlay_{}".format(track_index)
+        segments = track.get("segments")
+        if not isinstance(segments, list):
+            continue
+        for seg_index, seg in enumerate(segments):
+            if not isinstance(seg, dict):
+                continue
+            role = seg.get("role")
+            if isinstance(role, str):
+                role_key = role.strip().lower().replace(" ", "_")
+                if role_key in _BACKUP_ROLE_KEYS:
+                    continue
+            raw_path = seg.get("path")
+            motion_hit = False
+            if records:
+                record = find_motion_record(records, raw_path)
+                if record is not None and record.get("backlit_underexposed") is True:
+                    motion_hit = True
+            alert_hit = False
+            alert_val = seg.get("exposure_alert")
+            if isinstance(alert_val, str) and "backlit" in alert_val.lower():
+                alert_hit = True
+            if seg.get("backlit_underexposed") is True:
+                alert_hit = True
+            if not motion_hit and not alert_hit:
+                continue
+
+            seg_name = seg.get("name")
+            if not isinstance(seg_name, str) or not seg_name.strip():
+                seg_name = (
+                    Path(str(raw_path)).name if isinstance(raw_path, str) and raw_path else ""
+                )
+            start_sec = _raw_segment_target_start_sec(seg)
+
+            matched_item: Optional[dict[str, Any]] = None
+            for item in pending:
+                if (
+                    item.get("track") == track_name
+                    and item.get("segment_index") == seg_index
+                ):
+                    matched_item = item
+                    break
+            if matched_item is None:
+                matched_item = {
+                    "track": track_name,
+                    "segment_index": seg_index,
+                    "name": seg_name,
+                    "target_start_sec": start_sec,
+                    "reasons": [],
+                }
+                pending.append(matched_item)
+            reasons = matched_item.get("reasons")
+            if not isinstance(reasons, list):
+                reasons = []
+                matched_item["reasons"] = reasons
+            if not any(
+                "backlit" in str(reason).lower() or "背光" in str(reason)
+                for reason in reasons
+            ):
+                reasons.append(BACKLIT_EXPOSURE_REASON)
+    return pending
+
+
+def _extract_loudness_spread(loudness_doc: Any) -> Optional[dict[str, Any]]:
+    if loudness_doc is None:
+        return None
+    docs = (
+        [item for item in loudness_doc if isinstance(item, dict)]
+        if isinstance(loudness_doc, list)
+        else [loudness_doc]
+        if isinstance(loudness_doc, dict)
+        else []
+    )
+    for doc in docs:
+        if doc.get("lufs_spread_warning") is True:
+            tp_segments = doc.get("tp_limited_segments")
+            return {
+                "lufs_spread_warning": True,
+                "lufs_spread_db": doc.get("lufs_spread_db"),
+                "tp_limited_segments": (
+                    list(tp_segments) if isinstance(tp_segments, list) else []
+                ),
+                "advice_zh": doc.get("advice_zh"),
+            }
+    return None
+
+
+def _describe_tp_limited_segments(tp_segments: list[Any]) -> str:
+    parts: list[str] = []
+    for item in tp_segments:
+        if not isinstance(item, dict):
+            continue
+        raw_path = item.get("path")
+        if isinstance(raw_path, str) and raw_path.strip():
+            name = Path(raw_path).name
+        else:
+            name = "片段#{}".format(item.get("segment_index"))
+        detail = name
+        start_sec = item.get("start_sec")
+        if start_sec is not None:
+            detail += " @ {}s".format(start_sec)
+        post_gain = item.get("post_gain_lufs")
+        if post_gain is not None:
+            detail += "（post_gain_lufs={}）".format(post_gain)
+        diff = item.get("diff_from_max_db")
+        if diff is not None:
+            detail += "（比最响段低 {} dB）".format(diff)
+        parts.append(detail)
+    if not parts:
+        return "（报告未列出具体 TP 受限片段明细）"
+    return "、".join(parts)
+
+
+def _build_loudness_spread_checklist_item(spread: dict[str, Any]) -> str:
+    spread_db = spread.get("lufs_spread_db")
+    spread_text = (
+        "{} dB".format(spread_db) if spread_db is not None else "超过阈值"
+    )
+    tp_text = _describe_tp_limited_segments(spread.get("tp_limited_segments") or [])
+    return (
+        "响度极差提醒：应用安全增益后各段响度极差 {}，以下 TP 受限片段仍明显偏轻：{}；"
+        "请进剪映开启「人声响度统一 / 压限」后再导出，避免段间忽大忽小。".format(
+            spread_text, tp_text
+        )
+    )
+
+
+def _load_build_reports(args: argparse.Namespace) -> tuple[Any, Any, Any]:
+    try:
+        plan_doc = load_edit_plan(args.plan_json)
+    except Exception:  # noqa: BLE001 - build 已成功，回执增强失败不阻断
+        return None, None, None
+    base_dir = (
+        args.base_dir
+        if args.base_dir is not None
+        else str(Path(args.plan_json).resolve().parent)
+    )
+    motion_doc, loudness_doc, _warnings = resolve_report_documents(
+        plan_doc,
+        base_dir=base_dir,
+        motion_report=args.motion_report,
+        loudness_report=args.loudness_report,
+    )
+    return plan_doc, motion_doc, loudness_doc
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
     try:
-        validation = validate_edit_plan(args.plan_json, base_dir=args.base_dir)
+        validation = validate_edit_plan(
+            args.plan_json,
+            base_dir=args.base_dir,
+            motion_report=getattr(args, "motion_report", None),
+            loudness_report=getattr(args, "loudness_report", None),
+        )
     except PlanValidationError as exc:
         errors = list(exc.errors)
         validation = None
@@ -267,6 +563,33 @@ def _cmd_build(args: argparse.Namespace) -> int:
             _print_json({"ok": False, "error": message})
         return 1
 
+    plan_doc, motion_doc, loudness_doc = _load_build_reports(args)
+    raw_pending = getattr(result, "pending_refinements", []) or []
+    merged_pending = _collect_backlit_refinements(
+        plan_doc, motion_doc, list(raw_pending)
+    )
+    pending_refinements, stabilize_items, exposure_items = (
+        _normalize_pending_refinements(merged_pending)
+    )
+    loudness_spread = _extract_loudness_spread(loudness_doc)
+    checklist_items = list(DELIVERY_CHECKLIST)
+    if loudness_spread is not None:
+        checklist_items.append(
+            _build_loudness_spread_checklist_item(loudness_spread)
+        )
+    refinement_guidance = {
+        "stabilize": {
+            "count": len(stabilize_items),
+            "message": STABILIZE_MANUAL_GUIDANCE,
+            "items": stabilize_items,
+        },
+        "exposure": {
+            "count": len(exposure_items),
+            "message": EXPOSURE_ENGINE2_GUIDANCE,
+            "items": exposure_items,
+        },
+    }
+
     if args.no_verify:
         verify_text = "已跳过（--no-verify）"
     elif result.verified:
@@ -275,24 +598,33 @@ def _cmd_build(args: argparse.Namespace) -> int:
         verify_text = "未执行（缺少校验器）"
 
     if args.json:
-        _print_json(
-            {
-                "ok": True,
-                "draft_name": result.draft_name,
-                "draft_id": result.draft_id,
-                "output_dir": str(result.output_dir),
-                "files": list(result.files),
-                "video_track_count": result.video_track_count,
-                "video_segment_count": result.video_segment_count,
-                "subtitle_count": result.subtitle_count,
-                "total_duration_us": result.total_duration_us,
-                "fps": result.fps,
-                "unique_media_count": result.unique_media_count,
-                "verified": bool(result.verified),
-                "verification": verify_text,
-                "delivery_checklist": list(DELIVERY_CHECKLIST),
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "draft_name": result.draft_name,
+            "draft_id": result.draft_id,
+            "output_dir": str(result.output_dir),
+            "files": list(result.files),
+            "video_track_count": result.video_track_count,
+            "video_segment_count": result.video_segment_count,
+            "subtitle_count": result.subtitle_count,
+            "total_duration_us": result.total_duration_us,
+            "fps": result.fps,
+            "unique_media_count": result.unique_media_count,
+            "verified": bool(result.verified),
+            "verification": verify_text,
+            "pending_refinements": pending_refinements,
+            "refinement_guidance": refinement_guidance,
+            "delivery_checklist": checklist_items,
+        }
+        if loudness_spread is not None:
+            payload["lufs_spread_warning"] = True
+            payload["lufs_spread_db"] = loudness_spread.get("lufs_spread_db")
+            payload["tp_limited_segments"] = list(
+                loudness_spread.get("tp_limited_segments") or []
+            )
+            if loudness_spread.get("advice_zh"):
+                payload["loudness_advice_zh"] = loudness_spread["advice_zh"]
+        _print_json(payload)
         return 0
 
     print("明文草稿生成成功。")
@@ -306,8 +638,56 @@ def _cmd_build(args: argparse.Namespace) -> int:
         )
     )
     print("校验状态：{}".format(verify_text))
-    print("交付提醒（共 {} 项）：".format(len(DELIVERY_CHECKLIST)))
-    for index, item in enumerate(DELIVERY_CHECKLIST, start=1):
+    if pending_refinements:
+        print("待精修片段（共 {} 个）：".format(len(pending_refinements)))
+        for index, item in enumerate(pending_refinements, start=1):
+            reasons = item.get("reasons") or []
+            print(
+                "  {}. 轨道={} 片段#{} {} @ {}s：{}".format(
+                    index,
+                    item.get("track"),
+                    item.get("segment_index"),
+                    item.get("name"),
+                    item.get("target_start_sec"),
+                    "；".join(str(reason) for reason in reasons),
+                )
+            )
+    else:
+        print("待精修片段：无")
+    if stabilize_items:
+        print(
+            "抖动片段分流（共 {} 个，仅提示在剪映客户端手动开启防抖）：".format(
+                len(stabilize_items)
+            )
+        )
+        print("  {}".format(STABILIZE_MANUAL_GUIDANCE))
+        for index, item in enumerate(stabilize_items, start=1):
+            print(
+                "  {}. {} @ {}s：请附局部帧条（4-6 帧连拍）交用户在剪映客户端"
+                "右侧面板手动开启「防抖 → 推荐」。".format(
+                    index,
+                    item.get("name"),
+                    item.get("target_start_sec"),
+                )
+            )
+    if exposure_items:
+        print(
+            "曝光待调片段分流（共 {} 个，可附关键帧截图询问授权走引擎 2 调光）：".format(
+                len(exposure_items)
+            )
+        )
+        print("  {}".format(EXPOSURE_ENGINE2_GUIDANCE))
+        for index, item in enumerate(exposure_items, start=1):
+            print(
+                "  {}. {} @ {}s：请附关键帧截图询问用户是否授权走引擎 2 一行 CLI 调光"
+                "（python scripts/mcp_adapter/cli.py polish ...）。".format(
+                    index,
+                    item.get("name"),
+                    item.get("target_start_sec"),
+                )
+            )
+    print("交付提醒（共 {} 项）：".format(len(checklist_items)))
+    for index, item in enumerate(checklist_items, start=1):
         print("  {}. {}".format(index, item))
     return 0
 

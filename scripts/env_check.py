@@ -33,7 +33,7 @@ for _stream in (sys.stdout, sys.stderr):  # 强制 UTF-8，避免 Windows GBK �
 
 # ---------------------------------------------------------------- 常量
 
-BASELINE_JIANYING_VERSION = "12.0.0.15020"
+BASELINE_JIANYING_VERSION = "12.1.0.15067"
 MIN_JIANYING_VERSION = "11.9.1"
 EXPECTED_MCP_PKG = "@capcut/jianying-mcp"
 EXPECTED_MCP_VERSION = "0.8.118"
@@ -396,7 +396,17 @@ def check_optional_python_deps(find_spec_fn: Optional[Callable[[str], Any]] = No
     data = {"installed": installed, "missing": missing}
     if not missing:
         return _ok("optional_python_deps", "本地大脑可选 Python 依赖已全部安装：" + "、".join(installed), data)
-    return _warn("optional_python_deps", f"本地大脑可选 Python 依赖缺失：{'、'.join(missing)}；请执行 pip install -r requirements.txt 安装。该缺失不影响明文草稿与核心体检使用", "PY_DEPS_MISSING", data)
+    opencv_hint = (
+        "（其中 opencv 用于光流分析 motion.py 与按需人脸构图 frame.py）"
+        if "opencv" in missing
+        else ""
+    )
+    return _warn(
+        "optional_python_deps",
+        f"本地大脑可选 Python 依赖缺失：{'、'.join(missing)}{opencv_hint}；请执行 pip install -r requirements.txt 安装。该缺失不影响明文草稿与核心体检使用",
+        "PY_DEPS_MISSING",
+        data,
+    )
 
 
 # ---------------------------------------------------------------- 汇总与 CLI

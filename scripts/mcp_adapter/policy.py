@@ -200,6 +200,15 @@ DIRECTOR_IRONCLAD_CLAUSES = (
         ),
         "required_keywords": ("多轮抽帧", "自检", "一次性", "前轨片段"),
     },
+    {
+        "key": "no_retry_on_error",
+        "title": "禁止执行报错后反复重试",
+        "clause_text": (
+            "任一工具或片段执行报错时，立即中止该项并原样回报失败原因，"
+            "严禁在同一任务内反复重试。"
+        ),
+        "required_keywords": ("报错", "立即中止", "原样回报", "严禁", "反复重试"),
+    },
 )
 
 
@@ -547,7 +556,7 @@ def sanitize_and_validate_arguments(
 
 
 def validate_director_prompt(prompt: str) -> list[str]:
-    """检查导演提示词是否完整包含全部 2 条强约束原文（杜绝否定句关键词绕过）。"""
+    """检查导演提示词是否完整包含全部 3 条强约束原文（杜绝否定句关键词绕过）。"""
     text = prompt if isinstance(prompt, str) else ""
     missing: list[str] = []
     for clause in DIRECTOR_IRONCLAD_CLAUSES:
@@ -572,7 +581,7 @@ def build_director_prompt(
     include_header: bool = True,
     extra_constraints: list[str] | None = None,
 ) -> str:
-    """将核心剪辑指令与 2 条导演强约束组装成最终提示词（<= 2999 字符）。"""
+    """将核心剪辑指令与 3 条导演强约束组装成最终提示词（<= 2999 字符）。"""
     if not isinstance(core_instructions, str) or not core_instructions.strip():
         raise PolicyViolationError("core_instructions 必须为非空字符串")
 

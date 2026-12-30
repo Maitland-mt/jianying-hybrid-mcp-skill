@@ -16,6 +16,7 @@ EDITING_RULES_MD = SKILLS_DIR / "EDITING_RULES.md"
 ENV_SETUP_MD = SKILLS_DIR / "ENV_SETUP.md"
 PRESETS_DIR = SKILLS_DIR / "presets"
 SHORT_NEWS_PRESET_MD = PRESETS_DIR / "short_news.md"
+SCENIC_PRESET_MD = PRESETS_DIR / "scenic.md"
 DEFAULT_PRESET_MD = PRESETS_DIR / "default.md"
 
 # 严禁出现在新版 SKILL.md / EDITING_RULES.md 中的豆包专属概念与旧版双文件夹 handoff 残留
@@ -48,7 +49,7 @@ FORBIDDEN_TERMS = (
 class TestSkillDocs(unittest.TestCase):
     def test_skill_docs_exist_and_utf8_no_bom_lf(self) -> None:
         self.assertFalse((SKILLS_DIR / "SKILL.md").exists(), "仓库内不应保留旧路径 skills/SKILL.md")
-        for path in (SKILL_MD, EDITING_RULES_MD, ENV_SETUP_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
+        for path in (SKILL_MD, EDITING_RULES_MD, ENV_SETUP_MD, SHORT_NEWS_PRESET_MD, SCENIC_PRESET_MD, DEFAULT_PRESET_MD):
             self.assertTrue(path.is_file(), f"缺少文档：{path}")
             raw = path.read_bytes()
             self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), f"不允许 UTF-8 BOM：{path.name}")
@@ -57,7 +58,7 @@ class TestSkillDocs(unittest.TestCase):
             self.assertGreater(len(text.strip()), 200)
 
     def test_zero_doubao_and_legacy_handoff_remnants(self) -> None:
-        for path in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
+        for path in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, SCENIC_PRESET_MD, DEFAULT_PRESET_MD):
             text = path.read_text(encoding="utf-8")
             lowered = text.lower()
             for term in FORBIDDEN_TERMS:
@@ -73,16 +74,18 @@ class TestSkillDocs(unittest.TestCase):
             "scripts/env_check.py",
             "tests/smoke_test.py",
             "scripts/brain/media.py",
+            "scripts/brain/motion.py",
             "scripts/brain/loudness.py",
             "scripts/brain/select.py",
             "scripts/brain/asr.py",
             "scripts/brain/frame.py",
             "scripts/plain_draft/cli.py",
+            "scripts/mcp_adapter/cli.py",
             "scripts/mcp_adapter/",
             "skills/ENV_SETUP.md",
             "skills/EDITING_RULES.md",
             "`SKILL.md` 所在目录（安装根目录）",
-            "12.0.0.15020",
+            "12.1.0.15067",
             "@capcut/jianying-mcp@0.8.118",
             "路线 1",
             "路线 3",
@@ -109,11 +112,13 @@ class TestSkillDocs(unittest.TestCase):
         skill_lines = SKILL_MD.read_text(encoding="utf-8").splitlines()
         rules_lines = EDITING_RULES_MD.read_text(encoding="utf-8").splitlines()
         short_news_lines = SHORT_NEWS_PRESET_MD.read_text(encoding="utf-8").splitlines()
+        scenic_lines = SCENIC_PRESET_MD.read_text(encoding="utf-8").splitlines()
         default_lines = DEFAULT_PRESET_MD.read_text(encoding="utf-8").splitlines()
 
         self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
-        self.assertLessEqual(len(rules_lines), 75, "EDITING_RULES.md 应瘦身至 ~60 行")
-        self.assertTrue(30 <= len(short_news_lines) <= 50, "short_news.md 应在 30–50 行")
+        self.assertLessEqual(len(rules_lines), 65, "EDITING_RULES.md 应控在 ≤65 行")
+        self.assertTrue(35 <= len(short_news_lines) <= 50, "short_news.md 应在 35–50 行")
+        self.assertTrue(35 <= len(scenic_lines) <= 50, "scenic.md 应在 35–50 行")
         self.assertTrue(30 <= len(default_lines) <= 50, "default.md 应在 30–50 行")
 
         skill_text = "\n".join(skill_lines)
@@ -128,16 +133,18 @@ class TestSkillDocs(unittest.TestCase):
             "export_range",
             "visible",
             "skills/presets/short_news.md",
+            "skills/presets/scenic.md",
             "skills/presets/default.md",
-            "活动花絮",
-            "访谈",
-            "Vlog / 风景片",
+            "活动快剪",
+            "长访谈",
+            "Vlog",
             "探店打卡",
+            "clip_manifest.json",
             "-0.78",
         ):
             self.assertIn(phrase, skill_text, f"SKILL.md 缺少 V0.2-S1 关键内容：{phrase!r}")
 
-        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 3)
 
         # 7 处历史文档/代码漂移必须清零
         forbidden_drifts = (
@@ -150,7 +157,7 @@ class TestSkillDocs(unittest.TestCase):
             "只引用原片绝对路径",
             "60fps",
         )
-        for doc in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, DEFAULT_PRESET_MD):
+        for doc in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, SCENIC_PRESET_MD, DEFAULT_PRESET_MD):
             doc_text = doc.read_text(encoding="utf-8")
             for drift in forbidden_drifts:
                 self.assertNotIn(drift, doc_text, f"{doc.name} 残留漂移表述：{drift!r}")

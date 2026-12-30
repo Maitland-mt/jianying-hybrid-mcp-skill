@@ -12,8 +12,10 @@
   source_mtime/source_size，命中直接复用 segments，不重跑推理；
 - faster-whisper 固定 cpu + int8，默认 HF_ENDPOINT=https://hf-mirror.com，
   支持注入 model_loader 以便离线单元测试；
+- 可选静音谷底吸附（snap_silence，默认关闭）：基于本地音频 RMS 能量包络
+  在词/句边界外侧微吸附静音谷底，按停顿 > 1.0s 切分并输出建议切点 cut_points；
 - CLI 支持 --model/--lang/--start/--end/--no-vad/--traditional/--keep-fillers/
-  --word-timestamps/--json/--plain/--force/--warmup/--out。
+  --word-timestamps/--snap-silence/--json/--plain/--force/--warmup/--out。
 """
 
 from __future__ import annotations
@@ -130,6 +132,268 @@ def decode_pcm(
         return np.zeros((0,), dtype=np.float32)
     pcm = np.frombuffer(pcm_bytes, dtype="<i2").astype(np.float32) / 32768.0
     return pcm.astype(np.float32, copy=False)
+
+
+# ---------------------------------------------------------------- 静音谷底吸附
+
+
+def compute_rms_envelope(
+    samples: Any,
+    sr: int = DEFAULT_SR,
+    window_ms: float = 20.0,
+    hop_ms: float = 10.0,
+) -> Any:
+    """计算本地音频的 RMS 能量包络（纯函数，不落盘不联网）。
+
+    以 ``window_ms`` 毫秒为窗长、``hop_ms`` 毫秒为步进逐帧求均方根，
+    返回与各帧一一对应的 float32 一维数组；第 i 帧中心时刻为
+    ``(i * hop + window / 2) / sr`` 秒（样本不足一帧时返回单帧结果）。
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - 环境缺依赖时给出大白话提示
+        raise _common.BrainError(
+            "缺少 numpy，无法计算音频 RMS 包络；请先执行：pip install numpy"
+        ) from exc
+
+    sr_f = float(sr)
+    if sr_f <= 0:
+        raise _common.BrainError(f"采样率必须大于 0：{sr}")
+    window_ms_f = float(window_ms)
+    hop_ms_f = float(hop_ms)
+    if window_ms_f <= 0 or hop_ms_f <= 0:
+        raise _common.BrainError(
+            f"window_ms（{window_ms}）与 hop_ms（{hop_ms}）必须大于 0"
+        )
+
+    data = np.asarray(samples, dtype=np.float32).reshape(-1)
+    n = int(data.size)
+    if n == 0:
+        return np.zeros((0,), dtype=np.float32)
+
+    window = max(1, int(round(sr_f * window_ms_f / 1000.0)))
+    hop = max(1, int(round(sr_f * hop_ms_f / 1000.0)))
+    if n <= window:
+        rms = float(np.sqrt(np.mean(np.square(data, dtype=np.float64))))
+        return np.array([rms], dtype=np.float32)
+
+    squared = np.square(data, dtype=np.float64)
+    cumulative = np.concatenate(([0.0], np.cumsum(squared)))
+    starts = np.arange(0, n - window + 1, hop, dtype=np.int64)
+    sums = cumulative[starts + window] - cumulative[starts]
+    rms = np.sqrt(np.maximum(sums, 0.0) / float(window))
+    return rms.astype(np.float32)
+
+
+def _rms_frame_times(n_samples: int, sr: float, window_ms: float = 20.0, hop_ms: float = 10.0) -> Any:
+    """返回与 compute_rms_envelope 各帧对齐的帧中心时刻数组（秒）。"""
+    import numpy as np
+
+    window = max(1, int(round(float(sr) * window_ms / 1000.0)))
+    hop = max(1, int(round(float(sr) * hop_ms / 1000.0)))
+    if n_samples <= window:
+        return np.array([n_samples / (2.0 * float(sr))], dtype=np.float64)
+    starts = np.arange(0, n_samples - window + 1, hop, dtype=np.int64)
+    return (starts.astype(np.float64) + window / 2.0) / float(sr)
+
+
+def _find_rms_valley(
+    target: float,
+    lo: float,
+    hi: float,
+    envelope: Any,
+    frame_times: Any,
+) -> Optional[float]:
+    """在 [lo, hi] 内寻找 RMS 最小谷底帧中心时刻；无可用帧返回 None。"""
+    if envelope.size == 0 or frame_times.size == 0:
+        return None
+    lo_f = max(0.0, float(lo))
+    hi_f = max(lo_f, float(hi))
+    mask = (frame_times >= lo_f - 1e-9) & (frame_times <= hi_f + 1e-9)
+    indices = mask.nonzero()[0]
+    if indices.size == 0:
+        return None
+    values = envelope[indices]
+    min_value = float(values.min())
+    tolerance = 1e-9 + abs(min_value) * 1e-6
+    candidates = indices[values <= min_value + tolerance]
+    candidate_times = frame_times[candidates]
+    best_pos = int((abs(candidate_times - float(target))).argmin())
+    return float(candidate_times[best_pos])
+
+
+def snap_segments_to_silence(
+    segments: Sequence[Segment],
+    samples: Any,
+    sr: int = DEFAULT_SR,
+    *,
+    pause_threshold_sec: float = 1.0,
+    pad_sec: float = 0.22,
+    edge_pad_sec: float = 0.5,
+    search_window_sec: float = 0.18,
+) -> list[Segment]:
+    """把转写分段吸附到本地音频 RMS 能量谷底并给出建议切点列表。
+
+    规则：
+    - 相邻分段停顿 ``> pause_threshold_sec`` 才切分，否则并入同一组；
+    - 句间单侧保留 ``pad_sec`` 缓冲，整段首尾保留约 ``edge_pad_sec``，
+      并统一钳制在音频总时长 ``[0, duration]`` 内；
+    - 每个边界在外侧 ``search_window_sec`` 范围内搜索 RMS 最小谷底做
+      微吸附，避免劈在吸气声/尾音半截；分段带词级时间戳时优先用词边界。
+
+    返回建议切点列表，每项含 ``start`` / ``end`` / ``segment_indices`` /
+    ``snapped_left`` / ``snapped_right``。
+    """
+    try:
+        import numpy as np  # noqa: F401 - 确保与 compute_rms_envelope 一致
+    except ImportError as exc:  # pragma: no cover
+        raise _common.BrainError(
+            "缺少 numpy，无法执行静音谷底吸附；请先执行：pip install numpy"
+        ) from exc
+
+    if not segments:
+        return []
+    try:
+        n_samples = len(samples)
+    except TypeError:
+        n_samples = 0
+    sr_f = float(sr)
+    if sr_f <= 0:
+        raise _common.BrainError(f"采样率必须大于 0：{sr}")
+    if n_samples <= 0:
+        return []
+    duration = float(n_samples) / sr_f
+
+    pause_thr = max(0.0, float(pause_threshold_sec))
+    pad = max(0.0, float(pad_sec))
+    edge_pad = max(0.0, float(edge_pad_sec))
+    search_w = max(0.0, float(search_window_sec))
+
+    records: list[tuple[int, float, float]] = []
+    for idx, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            continue
+        try:
+            seg_start = float(seg["start"])
+            seg_end = float(seg["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(seg_start) and math.isfinite(seg_end)):
+            continue
+        if seg_end < seg_start:
+            seg_start, seg_end = seg_end, seg_start
+        left = seg_start
+        right = seg_end
+        words = seg.get("words")
+        if isinstance(words, (list, tuple)) and words:
+            word_starts: list[float] = []
+            word_ends: list[float] = []
+            for word in words:
+                if not isinstance(word, dict):
+                    continue
+                try:
+                    w_start = float(word.get("start_sec"))
+                    w_end = float(word.get("end_sec"))
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(w_start) and math.isfinite(w_end):
+                    word_starts.append(w_start)
+                    word_ends.append(w_end)
+            if word_starts:
+                left = min(word_starts)
+                right = max(word_ends)
+                if right < left:
+                    left, right = right, left
+        records.append((idx, left, right))
+    if not records:
+        return []
+
+    groups: list[dict[str, Any]] = []
+    for idx, left, right in records:
+        if groups and left - float(groups[-1]["raw_right"]) <= pause_thr + 1e-9:
+            group = groups[-1]
+            group["indices"].append(idx)
+            group["raw_right"] = max(float(group["raw_right"]), right)
+        else:
+            groups.append(
+                {
+                    "indices": [idx],
+                    "raw_left": left,
+                    "raw_right": right,
+                }
+            )
+    if not groups:
+        return []
+
+    group_count = len(groups)
+    desired_starts: list[float] = []
+    desired_ends: list[float] = []
+    for i, group in enumerate(groups):
+        raw_left = float(group["raw_left"])
+        raw_right = float(group["raw_right"])
+        desired_starts.append(raw_left - (edge_pad if i == 0 else pad))
+        desired_ends.append(raw_right + (edge_pad if i == group_count - 1 else pad))
+
+    # 停顿间隙极短时防止相邻切点交叉，退回间隙中点
+    for i in range(group_count - 1):
+        if desired_ends[i] > desired_starts[i + 1]:
+            midpoint = (
+                float(groups[i]["raw_right"]) + float(groups[i + 1]["raw_left"])
+            ) / 2.0
+            desired_ends[i] = midpoint
+            desired_starts[i + 1] = midpoint
+
+    desired_starts = [min(max(value, 0.0), duration) for value in desired_starts]
+    desired_ends = [min(max(value, 0.0), duration) for value in desired_ends]
+
+    envelope = compute_rms_envelope(samples, sr_f)
+    frame_times = _rms_frame_times(n_samples, sr_f)
+
+    cut_points: list[Segment] = []
+    previous_end = 0.0
+    for i, group in enumerate(groups):
+        start_target = desired_starts[i]
+        end_target = desired_ends[i]
+        raw_left = min(max(float(group["raw_left"]), 0.0), duration)
+        raw_right = min(max(float(group["raw_right"]), 0.0), duration)
+
+        start_lo = max(0.0, start_target - search_w, previous_end)
+        start_hi = max(start_lo, min(duration, start_target + search_w, raw_left))
+        start_valley = _find_rms_valley(
+            start_target, start_lo, start_hi, envelope, frame_times
+        )
+        snapped_left = start_valley is not None
+        if start_valley is None:
+            start_valley = start_target
+
+        end_lo = max(0.0, end_target - search_w, raw_right)
+        end_hi = min(duration, end_target + search_w)
+        if i + 1 < group_count:
+            end_hi = min(end_hi, desired_starts[i + 1])
+        end_hi = max(end_lo, end_hi)
+        end_valley = _find_rms_valley(
+            end_target, end_lo, end_hi, envelope, frame_times
+        )
+        snapped_right = end_valley is not None
+        if end_valley is None:
+            end_valley = end_target
+
+        start_time = min(max(float(start_valley), 0.0), duration)
+        end_time = min(max(float(end_valley), 0.0), duration)
+        if end_time < start_time:
+            end_time = start_time
+
+        cut_points.append(
+            {
+                "start": round(start_time, 3),
+                "end": round(end_time, 3),
+                "segment_indices": list(group["indices"]),
+                "snapped_left": snapped_left,
+                "snapped_right": snapped_right,
+            }
+        )
+        previous_end = end_time
+    return cut_points
 
 
 # ---------------------------------------------------------------- 繁转简
@@ -374,6 +638,7 @@ def cache_path_for(
     end: Optional[float] = None,
     cache_dir: Optional[PathLike] = None,
     word_timestamps: bool = False,
+    snap_silence: bool = False,
 ) -> Path:
     """根据源文件与全部转写参数生成稳定的缓存 JSON 路径。"""
     payload = {
@@ -388,6 +653,8 @@ def cache_path_for(
     }
     if word_timestamps:
         payload["word_timestamps"] = True
+    if snap_silence:
+        payload["snap_silence"] = True
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha1(serialized.encode("utf-8")).hexdigest()[:20]
     safe_model = re.sub(r"[^0-9A-Za-z_-]+", "_", str(model)) or "model"
@@ -846,6 +1113,8 @@ def _build_result(
     cached: bool,
     segments: list[Segment],
     word_timestamps: bool = False,
+    snap_silence: bool = False,
+    cut_points: Optional[list[Segment]] = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "source": str(Path(source).expanduser()),
@@ -864,7 +1133,52 @@ def _build_result(
         result["segments"] = [
             dict(seg, words=list(seg.get("words") or [])) for seg in segments
         ]
+    if snap_silence:
+        result["snap_silence"] = True
+        result["cut_points"] = list(cut_points or [])
     return result
+
+
+def _compute_cut_points(
+    audio: Any,
+    segments: Sequence[Segment],
+    offset: float = 0.0,
+) -> list[Segment]:
+    """把绝对时间戳分段临时平移回音频相对时间后做谷底吸附，再平移回去。"""
+    try:
+        n_samples = len(audio)
+    except TypeError:
+        n_samples = 0
+    if n_samples <= 0:
+        return []
+    shifted: list[Segment] = []
+    for seg in segments:
+        item = dict(seg)
+        item["start"] = float(seg["start"]) - offset
+        item["end"] = float(seg["end"]) - offset
+        words = seg.get("words")
+        if isinstance(words, (list, tuple)) and words:
+            item["words"] = [
+                dict(
+                    word,
+                    start_sec=float(word["start_sec"]) - offset,
+                    end_sec=float(word["end_sec"]) - offset,
+                )
+                for word in words
+                if isinstance(word, dict)
+            ]
+        shifted.append(item)
+    points = snap_segments_to_silence(shifted, audio, DEFAULT_SR)
+    if offset:
+        points = [
+            dict(
+                point,
+                start=round(float(point["start"]) + offset, 3),
+                end=round(float(point["end"]) + offset, 3),
+            )
+            for point in points
+        ]
+    return points
 
 
 def transcribe(
@@ -882,6 +1196,7 @@ def transcribe(
     cache_dir: Optional[PathLike] = None,
     model_loader: Optional[Callable[..., Any]] = None,
     word_timestamps: bool = False,
+    snap_silence: bool = False,
 ) -> dict[str, Any]:
     """本地离线转写主入口：缓存命中直接复用，未命中才解码 + 推理并回写缓存。"""
     _ensure_hf_endpoint()
@@ -906,6 +1221,7 @@ def transcribe(
     clean = bool(clean_fillers)
     use_vad = bool(use_vad)
     word_ts = bool(word_timestamps)
+    snap = bool(snap_silence)
 
     cache_file = cache_path_for(
         source_path,
@@ -917,6 +1233,7 @@ def transcribe(
         end=end,
         cache_dir=cache_dir,
         word_timestamps=word_ts,
+        snap_silence=snap,
     )
 
     if not force:
@@ -932,6 +1249,16 @@ def transcribe(
             word_timestamps=word_ts,
         )
         if cached_segments is not None:
+            cached_cut_points: Optional[list[Segment]] = None
+            if snap:
+                cached_audio = decode_pcm(
+                    source_path, start=start, end=end, sr=DEFAULT_SR
+                )
+                cached_cut_points = _compute_cut_points(
+                    cached_audio,
+                    cached_segments,
+                    offset=start if start is not None else 0.0,
+                )
             return _build_result(
                 source_path,
                 model=model,
@@ -944,6 +1271,8 @@ def transcribe(
                 cached=True,
                 segments=cached_segments,
                 word_timestamps=word_ts,
+                snap_silence=snap,
+                cut_points=cached_cut_points,
             )
 
     audio = decode_pcm(source_path, start=start, end=end, sr=DEFAULT_SR)
@@ -1013,6 +1342,10 @@ def transcribe(
                     }
                 )
 
+    cut_points: Optional[list[Segment]] = None
+    if snap:
+        cut_points = _compute_cut_points(audio, processed, offset=offset)
+
     try:
         write_cache(
             cache_file,
@@ -1043,6 +1376,8 @@ def transcribe(
         cached=False,
         segments=processed,
         word_timestamps=word_ts,
+        snap_silence=snap,
+        cut_points=cut_points,
     )
 
 
@@ -1091,6 +1426,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="导出词级时间戳（默认关闭）",
     )
+    parser.add_argument(
+        "--snap-silence",
+        action="store_true",
+        help="静音谷底吸附并输出建议切点 cut_points（建议配合 --word-timestamps，默认关闭）",
+    )
     parser.add_argument("--json", action="store_true", help="输出 JSON")
     parser.add_argument("--plain", action="store_true", help="只输出纯文本")
     parser.add_argument("--force", action="store_true", help="强制忽略缓存重新推理")
@@ -1131,6 +1471,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             warmup=args.warmup,
             cache_dir=args.cache_dir,
             word_timestamps=args.word_timestamps,
+            snap_silence=args.snap_silence,
         )
     except _common.BrainError as exc:
         print(f"错误：{exc}", file=sys.stderr)

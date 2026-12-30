@@ -456,18 +456,42 @@ class PolicyGuardTests(unittest.TestCase):
 
 
 class DirectorPromptTests(unittest.TestCase):
-    def test_build_prompt_injects_all_two_clauses(self):
+    def test_build_prompt_injects_all_three_clauses(self):
         prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")
         self.assertEqual(policy.validate_director_prompt(prompt), [])
-        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 3)
         self.assertEqual(
             {clause["key"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES},
-            {"no_auto_transition", "no_multi_round_self_check"},
+            {
+                "no_auto_transition",
+                "no_multi_round_self_check",
+                "no_retry_on_error",
+            },
         )
         for clause in policy.DIRECTOR_IRONCLAD_CLAUSES:
             self.assertIn(clause["clause_text"], prompt)
             for keyword in clause["required_keywords"]:
                 self.assertIn(keyword, prompt)
+
+    def test_third_engineering_clause_forbids_retry_on_error(self):
+        clauses = {
+            clause["key"]: clause for clause in policy.DIRECTOR_IRONCLAD_CLAUSES
+        }
+        self.assertIn("no_retry_on_error", clauses)
+        clause = clauses["no_retry_on_error"]
+        self.assertIn(
+            "任一工具或片段执行报错时，立即中止该项并原样回报失败原因，"
+            "严禁在同一任务内反复重试",
+            clause["clause_text"],
+        )
+        for keyword in ("报错", "立即中止", "原样回报", "反复重试"):
+            self.assertIn(keyword, clause["required_keywords"])
+        prompt = policy.build_director_prompt("请给这段素材调光")
+        self.assertIn(clause["clause_text"], prompt)
+        self.assertEqual(policy.validate_director_prompt(prompt), [])
+        stripped = prompt.replace(clause["clause_text"], "")
+        missing = policy.validate_director_prompt(stripped)
+        self.assertTrue(any("no_retry_on_error" in item for item in missing))
 
     def test_aesthetic_clauses_no_longer_required(self):
         prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")
@@ -475,10 +499,10 @@ class DirectorPromptTests(unittest.TestCase):
         self.assertNotIn("clip_adjust_no_filter_layer", prompt)
         self.assertEqual(policy.validate_director_prompt(prompt), [])
         # 即使显式省略顶部安全区与滤镜层条款，也不再被判定缺少强约束
-        only_two = "\n".join(
+        only_ironclad = "\n".join(
             clause["clause_text"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES
         )
-        self.assertEqual(policy.validate_director_prompt(only_two), [])
+        self.assertEqual(policy.validate_director_prompt(only_ironclad), [])
 
     def test_omitting_either_engineering_red_line_still_rejected(self):
         prompt = policy.build_director_prompt("请把这段旅行素材剪成 30 秒短片")

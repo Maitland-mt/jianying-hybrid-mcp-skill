@@ -1502,6 +1502,34 @@ class TestCliEndToEnd(_MediaFixtureMixin, unittest.TestCase):
         self.assertEqual(payload["state"], "encrypted")
         self.assertEqual(encrypted_file.read_bytes(), before)
 
+    def test_v03_h2_text_track_and_segment_visible_and_no_audio_fades(self) -> None:
+        plan = self._valid_plan()
+        plan["subtitles_visible"] = False
+        plan["subtitles"] = [
+            {
+                "text": "结构条一",
+                "target_start_us": 0,
+                "target_duration_us": 500_000,
+                "visible": False,
+            },
+            {
+                "text": "结构条二",
+                "target_start_us": 500_000,
+                "target_duration_us": 500_000,
+            },
+        ]
+        result, _, _ = self.build_draft(plan, out_name="text_visible_h2")
+        self.assertTrue(result.verified)
+        content = read_json_file(result.output_dir / "draft_content.json")
+        text_tracks = [t for t in content["tracks"] if t["type"] == "text"]
+        self.assertEqual(len(text_tracks), 1)
+        self.assertEqual(text_tracks[0]["attribute"], 2)
+        self.assertIs(text_tracks[0]["segments"][0]["visible"], False)
+        self.assertIs(text_tracks[0]["segments"][1]["visible"], True)
+        self.assertEqual(content["materials"]["audio_fades"], [])
+        video_tracks = [t for t in content["tracks"] if t["type"] == "video"]
+        self.assertEqual(len(video_tracks[0]["segments"][0]["extra_material_refs"]), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

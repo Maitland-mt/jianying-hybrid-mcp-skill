@@ -1081,26 +1081,17 @@ class TestSpecialForcesWorkflows(AdapterTestBase):
     def test_run_clip_stabilization_director_prompt_and_reminder(self):
         transport = self._task_transport("task-stab")
         client = self.make_approved_client(transport)
-        result = run_clip_stabilization(
-            client,
-            "p-stab",
-            clip_desc="00:05 主持人手部特写镜头",
-            level="强",
-            poll=False,
-        )
-        prompt = result["director_prompt"]
-        self.assertEqual(prompt, transport.calls[0]["args"]["user_request"])
-        self.assertEqual(transport.calls[0]["tool"], "open_and_submit_task")
-        self.assertIn("防抖", prompt)
-        self.assertIn("「强」", prompt)
-        self.assertIn("00:05 主持人手部特写镜头", prompt)
-        self.assertEqual(policy.validate_director_prompt(prompt), [])
-        for clause in DIRECTOR_CLAUSES:
-            self.assertIn(clause, prompt)
-        self.assertEqual(result["visual_verify_reminder"], VISUAL_VERIFY_REMINDER)
-        self.assertTrue(result["visual_verify_reminder"])
-        self.assertEqual(result["task_result"]["status"], "completed")
-        self.assertEqual(result["task_result"]["taskId"], "task-stab")
+        with self.assertRaises(policy.PolicyViolationError) as ctx:
+            run_clip_stabilization(
+                client,
+                "p-stab",
+                clip_desc="00:05 主持人手部特写镜头",
+                level="强",
+                poll=False,
+            )
+        self.assertIn("video_stable matrix path escapes the draft root", str(ctx.exception))
+        self.assertIn("手动开启", str(ctx.exception))
+        self.assertEqual(transport.calls, [])
 
     def test_run_clip_color_adjust_director_prompt_and_validation(self):
         transport = self._task_transport("task-color")
@@ -1992,9 +1983,12 @@ class TestSecurityAuditRegressions(AdapterTestBase):
         self.assertIn(negated, built)
         for clause in policy.DIRECTOR_IRONCLAD_CLAUSES:
             self.assertIn(clause["clause_text"], built)
-        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 2)
+        self.assertEqual(len(policy.DIRECTOR_IRONCLAD_CLAUSES), 3)
         keys = {clause["key"] for clause in policy.DIRECTOR_IRONCLAD_CLAUSES}
-        self.assertEqual(keys, {"no_auto_transition", "no_multi_round_self_check"})
+        self.assertEqual(
+            keys,
+            {"no_auto_transition", "no_multi_round_self_check", "no_retry_on_error"},
+        )
         self.assertNotIn("top_safe_zone_title", keys)
         self.assertNotIn("clip_adjust_no_filter_layer", keys)
         self.assertNotIn("片头标题必须放在顶部安全区", built)

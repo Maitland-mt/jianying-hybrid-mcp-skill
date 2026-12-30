@@ -76,7 +76,7 @@ def _seven_ok_checks() -> list[ec.CheckResult]:
 
 class TestConstants(unittest.TestCase):
     def test_constants_locked(self):
-        self.assertEqual(ec.BASELINE_JIANYING_VERSION, "12.0.0.15020")
+        self.assertEqual(ec.BASELINE_JIANYING_VERSION, "12.1.0.15067")
         self.assertEqual(ec.MIN_JIANYING_VERSION, "11.9.1")
         self.assertEqual(ec.EXPECTED_MCP_PKG, "@capcut/jianying-mcp")
         self.assertEqual(ec.EXPECTED_MCP_VERSION, "0.8.118")
@@ -111,8 +111,8 @@ class TestJianyingVersion(unittest.TestCase):
         _configure_ini(self.local, ec.BASELINE_JIANYING_VERSION)
         res = ec.check_jianying_version(self.local)
         self.assertEqual(res.status, ec.STATUS_OK)
-        self.assertIn("12.0.0.15020", res.message)
-        self.assertEqual(res.data["version"], "12.0.0.15020")
+        self.assertIn("12.1.0.15067", res.message)
+        self.assertEqual(res.data["version"], "12.1.0.15067")
         self.assertIn("Configure.ini", res.data["source"])
         self.assertEqual(res.code, "")
         self.assertEqual(res.fix_guide, "")
@@ -143,11 +143,11 @@ class TestJianyingVersion(unittest.TestCase):
 
     def test_missing_configure_ini_falls_back_to_apps_dir_max(self):
         apps = self.local / "JianyingPro" / "Apps"
-        for name in ("10.6.0.14057", "11.6.0.14552", "12.0.0.15020", "not-a-version"):
+        for name in ("10.6.0.14057", "11.6.0.14552", "12.1.0.15067", "not-a-version"):
             (apps / name).mkdir(parents=True)
         res = ec.check_jianying_version(self.local)
         self.assertEqual(res.status, ec.STATUS_OK)
-        self.assertEqual(res.data["version"], "12.0.0.15020")
+        self.assertEqual(res.data["version"], "12.1.0.15067")
         self.assertIn("Apps", res.data["source"])
 
     def test_apps_dir_max_picks_highest_numeric(self):
@@ -169,7 +169,7 @@ class TestJianyingVersion(unittest.TestCase):
         apps = self.local / "JianyingPro" / "Apps"
         apps.mkdir(parents=True)
         (apps / "Configure.ini").write_text("[jianyingpro]\ncurrent_version=\n", encoding="utf-8")
-        (apps / "12.0.0.15020").mkdir()
+        (apps / "12.1.0.15067").mkdir()
         res = ec.check_jianying_version(self.local)
         self.assertEqual(res.status, ec.STATUS_OK)
         self.assertIn("Apps", res.data["source"])
@@ -548,6 +548,8 @@ class TestOptionalPythonDeps(unittest.TestCase):
         self.assertNotEqual(res.status, ec.STATUS_ERROR)
         self.assertIn("Pillow", res.message)
         self.assertIn("opencv", res.message)
+        self.assertIn("motion.py", res.message)
+        self.assertIn("frame.py", res.message)
         self.assertIn("pip install -r requirements.txt", res.message)
         self.assertEqual(res.data["missing"], ["Pillow", "opencv"])
         self.assertEqual(res.data["installed"], ["numpy", "faster-whisper"])

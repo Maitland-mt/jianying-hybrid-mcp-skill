@@ -1276,7 +1276,9 @@ class TestGuard3EditPlanValidator(unittest.TestCase):
         )
         result = self._validate(plan)
         self.assertTrue(result.ok, result.errors)
-        self.assertEqual(result.warnings, [])
+        # V0.3-P3：未传 --motion-report 时仅允许出现 1 条非阻塞催跑轻告警
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("--motion-report", result.warnings[0])
 
     def test_clean_plan_post_export_range_clip_has_zero_warnings(self) -> None:
         plan = self._valid_plan()
@@ -1299,7 +1301,9 @@ class TestGuard3EditPlanValidator(unittest.TestCase):
         plan["export_range"] = {"start_us": 0, "duration_us": 1_000_000}
         result = self._validate(plan)
         self.assertTrue(result.ok, result.errors)
-        self.assertEqual(result.warnings, [])
+        # V0.3-P3：未传 --motion-report 时仅允许出现 1 条非阻塞催跑轻告警
+        self.assertEqual(len(result.warnings), 1)
+        self.assertIn("--motion-report", result.warnings[0])
 
 
 class TestCliValidateJsonContract(unittest.TestCase):
@@ -1477,6 +1481,122 @@ class TestCliValidateJsonContract(unittest.TestCase):
         self.assertIn("转场", output)
         self.assertIn("BGM", output)
         self.assertIn("register", output)
+        self.assertIn("mcp_adapter/cli.py polish", output)
+        self.assertIn("待精修片段：无", output)
+
+    def test_v03_h2_subtitle_visible_and_motion_warnings_non_blocking(self) -> None:
+        plan = self._plan()
+        plan["subtitles_visible"] = False
+        plan["subtitles"] = [
+            {
+                "text": "结构条A",
+                "target_start_us": 0,
+                "target_duration_us": 1_000_000,
+                "font_size": 10.0,
+                "transform_y": -0.55,
+                "visible": False,
+            }
+        ]
+        plan["video_tracks"][0]["segments"] = [
+            {
+                "path": "a.mp4",
+                "source_start_us": 0,
+                "source_duration_us": 1_000_000,
+                "target_start_us": 0,
+                "motion": "pan_left",
+                "motion_magnitude": "strong",
+                "needs_stabilize": True,
+            },
+            {
+                "path": "a.mp4",
+                "source_start_us": 1_000_000,
+                "source_duration_us": 1_000_000,
+                "target_start_us": 1_000_000,
+                "motion": "pan_right",
+                "motion_magnitude": "static",
+                "exposure_delta_ev": 0.8,
+            },
+        ]
+        result = pm.validate_edit_plan(
+            plan, media_prober=self.prober, base_dir=self.tmp
+        )
+        self.assertTrue(result.ok, result.errors)
+        assert result.normalized_plan is not None
+        self.assertIs(result.normalized_plan["subtitles_visible"], False)
+        self.assertIs(result.normalized_plan["subtitles"][0]["visible"], False)
+        joined_warnings = "\n".join(result.warnings)
+        self.assertIn("运镜衔接提示", joined_warnings)
+        self.assertIn("pan_left → pan_right", joined_warnings)
+        self.assertIn("运动衔接提示", joined_warnings)
+
+    def test_v03_h2_build_pending_refinements_dual_mode(self) -> None:
+        plan = self._plan()
+        plan["video_tracks"][0]["segments"] = [
+            {
+                "path": "a.mp4",
+                "source_start_us": 0,
+                "source_duration_us": 1_000_000,
+                "target_start_us": 0,
+                "name": "抖动镜头",
+                "needs_stabilize": True,
+                "exposure_alert": "absolute",
+            }
+        ]
+        plan_path = self.tmp / "pending_plan.json"
+        plan_path.write_text(
+            json.dumps(plan, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        out_dir = self.tmp / "pending_out"
+        out_dir.mkdir()
+        root_dir = self.tmp / "pending_root"
+        root_dir.mkdir()
+
+        stdout_json = io.StringIO()
+        with mock.patch.object(pm, "probe_media", side_effect=self.prober):
+            with contextlib.redirect_stdout(stdout_json):
+                code = cli.main(
+                    [
+                        "build",
+                        str(plan_path),
+                        "--base-dir",
+                        str(self.tmp),
+                        "--output-parent",
+                        str(out_dir),
+                        "--draft-root",
+                        str(root_dir),
+                        "--json",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        payload = json.loads(stdout_json.getvalue())
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(len(payload["pending_refinements"]), 1)
+        item = payload["pending_refinements"][0]
+        self.assertEqual(item["name"], "抖动镜头")
+        self.assertTrue(any("needs_stabilize" in r for r in item["reasons"]))
+        self.assertTrue(any("exposure_alert" in r for r in item["reasons"]))
+
+        stdout_text = io.StringIO()
+        with mock.patch.object(pm, "probe_media", side_effect=self.prober):
+            with contextlib.redirect_stdout(stdout_text):
+                code = cli.main(
+                    [
+                        "build",
+                        str(plan_path),
+                        "--base-dir",
+                        str(self.tmp),
+                        "--output-parent",
+                        str(out_dir),
+                        "--draft-root",
+                        str(root_dir),
+                    ]
+                )
+        self.assertEqual(code, 0)
+        output = stdout_text.getvalue()
+        self.assertIn("待精修片段（共 1 个）", output)
+        self.assertIn("抖动镜头", output)
+        self.assertIn("python scripts/mcp_adapter/cli.py polish", output)
 
 
 if __name__ == "__main__":

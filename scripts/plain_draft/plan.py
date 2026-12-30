@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -75,6 +76,14 @@ ALLOWED_SEGMENT_KEYS = frozenset(
         "bucket",
         "name",
         "visible",
+        "motion",
+        "motion_magnitude",
+        "phase_type",
+        "creation_time",
+        "needs_stabilize",
+        "exposure_alert",
+        "exposure_delta_ev",
+        "exposure_ev",
     }
 )
 
@@ -91,8 +100,20 @@ ALLOWED_SUBTITLE_KEYS = frozenset(
         "text_color",
         "border_color",
         "border_width",
+        "visible",
     }
 )
+
+_MOTION_DIRECTION_OPPOSITES = {
+    "pan_left": "pan_right",
+    "pan_right": "pan_left",
+    "tilt_up": "tilt_down",
+    "tilt_down": "tilt_up",
+    "zoom_in": "zoom_out",
+    "zoom_out": "zoom_in",
+}
+
+_STRONG_MOTION_MAGNITUDES = frozenset({"strong", "high", "fast"})
 
 ALLOWED_EXPORT_RANGE_KEYS = frozenset(
     {
@@ -302,6 +323,908 @@ def _optional_number(
     return True, value
 
 
+def _normalize_analysis_fields(
+    seg_raw: dict[str, Any], seg_label: str, warnings: list[str]
+) -> dict[str, Any]:
+    """轻量归一化分析透传字段；类型不合法仅追加非阻塞告警，绝不阻断旧计划。"""
+    result: dict[str, Any] = {}
+    if "motion" in seg_raw:
+        motion_raw = seg_raw["motion"]
+        if isinstance(motion_raw, str) and motion_raw.strip():
+            result["motion"] = motion_raw.strip()
+        else:
+            warnings.append(
+                "{} 的 motion 建议为非空字符串（当前值：{!r}），已忽略该透传字段".format(
+                    seg_label, motion_raw
+                )
+            )
+    if "motion_magnitude" in seg_raw:
+        mag_raw = seg_raw["motion_magnitude"]
+        if isinstance(mag_raw, str) and mag_raw.strip():
+            result["motion_magnitude"] = mag_raw.strip()
+        else:
+            mag_num = _finite_number(mag_raw)
+            if mag_num is not None:
+                result["motion_magnitude"] = mag_raw
+            else:
+                warnings.append(
+                    "{} 的 motion_magnitude 建议为非空字符串或有限数字（当前值：{!r}），已忽略该透传字段".format(
+                        seg_label, mag_raw
+                    )
+                )
+    if "phase_type" in seg_raw:
+        phase_raw = seg_raw["phase_type"]
+        if isinstance(phase_raw, str) and phase_raw.strip():
+            result["phase_type"] = phase_raw.strip()
+        else:
+            warnings.append(
+                "{} 的 phase_type 建议为非空字符串（当前值：{!r}），已忽略该透传字段".format(
+                    seg_label, phase_raw
+                )
+            )
+    if "creation_time" in seg_raw:
+        created_raw = seg_raw["creation_time"]
+        if isinstance(created_raw, str) and created_raw.strip():
+            result["creation_time"] = created_raw.strip()
+        else:
+            created_num = _finite_number(created_raw)
+            if created_num is not None:
+                result["creation_time"] = created_raw
+            else:
+                warnings.append(
+                    "{} 的 creation_time 建议为非空字符串或有限数字（当前值：{!r}），已忽略该透传字段".format(
+                        seg_label, created_raw
+                    )
+                )
+    if "needs_stabilize" in seg_raw:
+        stab_raw = seg_raw["needs_stabilize"]
+        if isinstance(stab_raw, bool):
+            result["needs_stabilize"] = stab_raw
+        else:
+            warnings.append(
+                "{} 的 needs_stabilize 建议为布尔值（当前值：{!r}），已忽略该透传字段".format(
+                    seg_label, stab_raw
+                )
+            )
+    if "exposure_alert" in seg_raw:
+        alert_raw = seg_raw["exposure_alert"]
+        if (
+            isinstance(alert_raw, (bool, str, int, float))
+            and not (
+                isinstance(alert_raw, float) and not math.isfinite(alert_raw)
+            )
+        ):
+            result["exposure_alert"] = alert_raw
+        else:
+            warnings.append(
+                "{} 的 exposure_alert 建议为布尔值/字符串/数字（当前值：{!r}），已忽略该透传字段".format(
+                    seg_label, alert_raw
+                )
+            )
+    for numeric_key in ("exposure_delta_ev", "exposure_ev"):
+        if numeric_key in seg_raw:
+            raw_val = seg_raw[numeric_key]
+            num_val = _finite_number(raw_val)
+            if num_val is not None:
+                result[numeric_key] = raw_val
+            else:
+                warnings.append(
+                    "{} 的 {} 建议为有限数字（当前值：{!r}），已忽略该透传字段".format(
+                        seg_label, numeric_key, raw_val
+                    )
+                )
+    return result
+
+
+def _normalize_motion_token(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text:
+            return text
+    return None
+
+
+_NON_PURE_PHASE_TYPES = frozenset({"transition", "mixed_motion", "oscillating"})
+_MOTION_V03_NEW_FIELDS = (
+    "exposure_rank",
+    "stability_score",
+    "is_complete_motion",
+    "backlit_underexposed",
+)
+_BACKUP_ROLE_KEYS = frozenset({"backup_pool", "backup", "备用", "备选"})
+
+
+def _load_report_document(
+    report: Any,
+    *,
+    base_dir: Path,
+    label: str,
+    warnings: list[str],
+) -> Any:
+    """读取关联分析报告（JSON 路径或已解析对象）；任何失败仅追加非阻塞告警。"""
+    if report is None:
+        return None
+    if isinstance(report, (dict, list)):
+        return report
+    if isinstance(report, (str, os.PathLike)):
+        text = str(report).strip()
+        if not text:
+            warnings.append("{} 路径为空，已忽略相关非阻塞检查".format(label))
+            return None
+        candidate = Path(text)
+        if not candidate.is_absolute():
+            candidate = base_dir / candidate
+        try:
+            raw = candidate.read_text(encoding="utf-8-sig")
+            doc = json.loads(raw)
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            warnings.append(
+                "无法读取{}：{}（{}），已跳过相关非阻塞检查".format(
+                    label, candidate, exc
+                )
+            )
+            return None
+        if not isinstance(doc, (dict, list)):
+            warnings.append(
+                "{} 顶层必须是 JSON 对象或列表，已跳过相关非阻塞检查".format(label)
+            )
+            return None
+        return doc
+    warnings.append("{} 必须是路径或 JSON 对象，已忽略相关非阻塞检查".format(label))
+    return None
+
+
+def _looks_like_motion_record(obj: Any) -> bool:
+    if not isinstance(obj, dict):
+        return False
+    if "virtual_segments" in obj:
+        return True
+    if "path" in obj and any(
+        key in obj
+        for key in (
+            "duration",
+            "exposure_ev",
+            "stability",
+            "skipped_long",
+            "skipped_excluded",
+            "backlit_underexposed",
+            "frames_analyzed",
+            "width",
+        )
+    ):
+        return True
+    return False
+
+
+def _extract_motion_records(report_doc: Any) -> list[dict[str, Any]]:
+    """兼容 scan-dir（items/results/files/videos 列表或字典）与单条 scan JSON。"""
+    records: list[dict[str, Any]] = []
+    if isinstance(report_doc, list):
+        for item in report_doc:
+            if isinstance(item, dict):
+                if _looks_like_motion_record(item):
+                    records.append(item)
+                else:
+                    records.extend(_extract_motion_records(item))
+        return records
+    if not isinstance(report_doc, dict):
+        return records
+    if _looks_like_motion_record(report_doc):
+        return [report_doc]
+    for key in ("videos", "items", "results", "files", "records"):
+        if key not in report_doc:
+            continue
+        value = report_doc[key]
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, dict):
+                    records.append(item)
+        elif isinstance(value, dict):
+            for map_key, item in value.items():
+                if isinstance(item, dict):
+                    record = dict(item)
+                    if "path" not in record and isinstance(map_key, str):
+                        record["path"] = map_key
+                    records.append(record)
+        if records:
+            return records
+    for map_key, item in report_doc.items():
+        if isinstance(item, dict) and _looks_like_motion_record(item):
+            record = dict(item)
+            if "path" not in record and isinstance(map_key, str):
+                record["path"] = map_key
+            records.append(record)
+        elif isinstance(item, list):
+            for sub in item:
+                if isinstance(sub, dict) and _looks_like_motion_record(sub):
+                    records.append(sub)
+    return records
+
+
+def _path_match_keys(raw_path: Any) -> list[str]:
+    if not isinstance(raw_path, str):
+        return []
+    text = raw_path.strip().replace("\\", "/")
+    if not text:
+        return []
+    keys: list[str] = [text.lower()]
+    name = text.rsplit("/", 1)[-1].lower()
+    if name and name not in keys:
+        keys.append(name)
+    return keys
+
+
+def _build_motion_record_index(
+    records: list[dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    index: dict[str, dict[str, Any]] = {}
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        for key in _path_match_keys(record.get("path")):
+            index.setdefault(key, record)
+    return index
+
+
+def _lookup_motion_record(
+    index: dict[str, dict[str, Any]], raw_path: Any
+) -> Optional[dict[str, Any]]:
+    for key in _path_match_keys(raw_path):
+        if key in index:
+            return index[key]
+    return None
+
+
+def _motion_schema_warnings(
+    records: list[dict[str, Any]], warnings: list[str]
+) -> None:
+    affected = 0
+    missing_fields: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        if record.get("skipped_long") or record.get("skipped_excluded"):
+            continue
+        vsegs = record.get("virtual_segments")
+        vseg_items = (
+            [item for item in vsegs if isinstance(item, dict)]
+            if isinstance(vsegs, list)
+            else []
+        )
+        missing_here: list[str] = []
+        for field in _MOTION_V03_NEW_FIELDS:
+            present = field in record
+            if not present:
+                present = any(field in item for item in vseg_items)
+            if not present:
+                missing_here.append(field)
+        if missing_here:
+            affected += 1
+            missing_fields.update(missing_here)
+    if affected:
+        warnings.append(
+            "旧缓存 Schema 提示：关联 motion 报告有 {} 条未跳过光流的记录缺少 "
+            "V0.3-P1/P2 新字段（{}），疑似旧缓存；请在新的独立 scratch 子目录"
+            "重跑 motion.py scan-dir。".format(
+                affected, "、".join(sorted(missing_fields))
+            )
+        )
+
+
+def _motion_phase_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    if not records:
+        return
+    index = _build_motion_record_index(records)
+    if not index:
+        return
+    eps = 1e-6
+    for track_index, track in enumerate(normalized_tracks):
+        if not isinstance(track, dict):
+            continue
+        if track.get("visible") is False:
+            continue
+        for seg_index, seg in enumerate(track.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            # 只跳过不可见/备用池片段；静音或 volume=0 的 V2 B-roll 仍须检查
+            if seg.get("visible") is False:
+                continue
+            role_val = seg.get("role")
+            if isinstance(role_val, str):
+                role_key = role_val.strip().lower().replace(" ", "_")
+                if role_key in _BACKUP_ROLE_KEYS:
+                    continue
+            record = _lookup_motion_record(index, seg.get("abs_path"))
+            if record is None:
+                continue
+            vsegs = record.get("virtual_segments")
+            if not isinstance(vsegs, list) or not vsegs:
+                continue
+            start_us = seg.get("source_start_us")
+            dur_us = seg.get("source_duration_us")
+            if (
+                isinstance(start_us, bool)
+                or isinstance(dur_us, bool)
+                or not isinstance(start_us, int)
+                or not isinstance(dur_us, int)
+                or start_us < 0
+                or dur_us <= 0
+            ):
+                continue
+            seg_start = start_us / 1_000_000.0
+            seg_end = (start_us + dur_us) / 1_000_000.0
+
+            parsed: list[
+                tuple[str, float, float, Optional[float], Optional[float], bool]
+            ] = []
+            for item in vsegs:
+                if not isinstance(item, dict):
+                    continue
+                ps = _finite_number(item.get("start_sec"))
+                pe = _finite_number(item.get("end_sec"))
+                if ps is None or pe is None or pe <= ps:
+                    continue
+                phase = str(item.get("phase_type") or "")
+                safe_s = _finite_number(item.get("safe_start_sec"))
+                safe_e = _finite_number(item.get("safe_end_sec"))
+                complete = bool(item.get("is_complete_motion"))
+                parsed.append((phase, ps, pe, safe_s, safe_e, complete))
+            if not parsed:
+                continue
+
+            has_oscillating_phase = any(item[0] == "oscillating" for item in parsed)
+
+            halved_complete: list[
+                tuple[str, float, float, Optional[float], Optional[float]]
+            ] = []
+            fits_pure = False
+            for phase, ps, pe, safe_s, safe_e, complete in parsed:
+                if phase in _NON_PURE_PHASE_TYPES:
+                    continue
+                lo = safe_s if safe_s is not None else ps
+                hi = safe_e if safe_e is not None else pe
+                overlap = min(seg_end, pe) - max(seg_start, ps)
+                if overlap <= eps:
+                    continue
+                covers_safe = seg_start <= lo + eps and seg_end >= hi - eps
+                if complete and not covers_safe:
+                    halved_complete.append((phase, ps, pe, safe_s, safe_e))
+                    continue
+                if seg_start >= lo - eps and seg_end <= hi + eps:
+                    fits_pure = True
+                    break
+            if fits_pure and not halved_complete:
+                continue
+
+            non_pure_overlaps: list[tuple[str, float, float]] = []
+            pure_overlaps: list[tuple[str, float, float]] = []
+            for phase, ps, pe, _safe_s, _safe_e, _complete in parsed:
+                overlap = min(seg_end, pe) - max(seg_start, ps)
+                if overlap <= eps:
+                    continue
+                if phase in _NON_PURE_PHASE_TYPES:
+                    non_pure_overlaps.append((phase, ps, pe))
+                else:
+                    pure_overlaps.append((phase, ps, pe))
+
+            reasons: list[str] = []
+            if non_pure_overlaps:
+                phase_text = "、".join(
+                    "{}({:.2f}–{:.2f}s)".format(phase, ps, pe)
+                    for phase, ps, pe in non_pure_overlaps
+                )
+                reasons.append("吃进 {} 拐点".format(phase_text))
+            if len(pure_overlaps) > 1:
+                reasons.append("跨越多段纯相位子段（{} 段）".format(len(pure_overlaps)))
+            if halved_complete:
+                halved_text = "、".join(
+                    "{}(完整稳段 {:.2f}–{:.2f}s)".format(
+                        phase,
+                        safe_s if safe_s is not None else ps,
+                        safe_e if safe_e is not None else pe,
+                    )
+                    for phase, ps, pe, safe_s, safe_e in halved_complete
+                )
+                reasons.append("腰斩完整运镜 {}".format(halved_text))
+            if has_oscillating_phase and "避免选用往返抽动区间" not in "，".join(
+                reasons
+            ):
+                reasons.append("避免选用往返抽动区间（oscillating 抽动相位）")
+            if not reasons:
+                reasons.append("未完整落在某个纯相位稳段安全区间内")
+
+            pure_candidates = [
+                item for item in parsed if item[0] not in _NON_PURE_PHASE_TYPES
+            ]
+            best: Optional[
+                tuple[str, float, float, Optional[float], Optional[float], bool]
+            ] = None
+            if pure_candidates:
+                def _rank(
+                    item: tuple[
+                        str, float, float, Optional[float], Optional[float], bool
+                    ]
+                ) -> tuple[float, float]:
+                    _phase, ps, pe, _ss, _se, _complete = item
+                    overlap = min(seg_end, pe) - max(seg_start, ps)
+                    center_distance = abs(
+                        (ps + pe) / 2.0 - (seg_start + seg_end) / 2.0
+                    )
+                    return (overlap, -center_distance)
+
+                best = max(pure_candidates, key=_rank)
+
+            safe_hint = "建议重新裁剪到单个纯相位稳段内"
+            if best is not None:
+                _phase, ps, pe, safe_s, safe_e, _complete = best
+                if safe_s is not None and safe_e is not None:
+                    safe_hint = "推荐改取 [{:.2f}, {:.2f}]s".format(safe_s, safe_e)
+                else:
+                    safe_hint = "该纯相位稳段约 [{:.2f}, {:.2f}]s".format(ps, pe)
+
+            seg_name = seg.get("name")
+            if not isinstance(seg_name, str) or not seg_name.strip():
+                raw_abs = seg.get("abs_path")
+                seg_name = (
+                    Path(str(raw_abs)).name if raw_abs else "片段#{}".format(seg_index)
+                )
+            warnings.append(
+                "纯相位越界提示：片段「{}」（第 {} 条轨第 {} 段，源 {:.2f}–{:.2f}s）{}；{}。".format(
+                    seg_name,
+                    track_index,
+                    seg_index,
+                    seg_start,
+                    seg_end,
+                    "，".join(reasons),
+                    safe_hint,
+                )
+            )
+
+
+_DEVICE_PREFIX_RE = re.compile(r"^([A-Za-z][A-Za-z_-]*?)(?=\d)")
+_BURST_MAX_INTERVAL_SEC = 120.0
+
+
+def _report_ref_given(value: Any) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, str):
+        return bool(value.strip())
+    return True
+
+
+def _has_visible_video_segment(normalized_tracks: list[dict[str, Any]]) -> bool:
+    for track in normalized_tracks:
+        if not isinstance(track, dict) or track.get("visible") is False:
+            continue
+        for seg in track.get("segments") or []:
+            if isinstance(seg, dict) and seg.get("visible") is not False:
+                return True
+    return False
+
+
+def _missing_motion_report_warning(
+    plan_doc: Any,
+    motion_report: Any,
+    normalized_tracks: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    plan_ref = plan_doc.get("motion_report") if isinstance(plan_doc, dict) else None
+    if _report_ref_given(motion_report) or _report_ref_given(plan_ref):
+        return
+    if not _has_visible_video_segment(normalized_tracks):
+        return
+    warnings.append(
+        "运镜与背光检查未激活：当前计划包含可见视频片段，但未传入 --motion-report，"
+        "且计划中也未关联 motion_report 路径；请先运行 `python scripts/brain/motion.py "
+        "scan-dir <素材目录>` 生成报告，并在 validate/build 时传入 --motion-report "
+        "<报告.json>，以激活运镜相位越界与背光黑主体检查。"
+    )
+
+
+def _extract_device_prefix(raw_path: Any) -> Optional[str]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        return None
+    name = Path(raw_path.strip().replace("\\", "/")).name
+    stem = Path(name).stem
+    match = _DEVICE_PREFIX_RE.match(stem)
+    if not match:
+        return None
+    prefix = match.group(1).strip().lower()
+    return prefix or None
+
+
+def _parse_creation_time(value: Any) -> Optional[float]:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = _finite_number(value)
+        return number
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        try:
+            return dt.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
+    return None
+
+
+def _orbit_direction_from_token(value: Any) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    lowered = raw.lower()
+    token = lowered.replace("-", "_").replace(" ", "_")
+    if "orbit" not in token and "环绕" not in raw:
+        return None
+    left_markers = (
+        "left",
+        "ccw",
+        "counterclockwise",
+        "counter_clockwise",
+        "anticlockwise",
+        "anti_clockwise",
+        "逆时针",
+        "左",
+    )
+    right_markers = (
+        "right",
+        "cw",
+        "clockwise",
+        "顺时针",
+        "右",
+    )
+    if any(marker in token for marker in left_markers):
+        return "left"
+    if any(marker in token for marker in right_markers):
+        return "right"
+    return "unspecified"
+
+
+def _record_overlapping_phase(
+    record: Optional[dict[str, Any]], seg: dict[str, Any]
+) -> Optional[str]:
+    if not isinstance(record, dict):
+        return None
+    vsegs = record.get("virtual_segments")
+    if not isinstance(vsegs, list):
+        return None
+    start_us = seg.get("source_start_us")
+    dur_us = seg.get("source_duration_us")
+    if (
+        isinstance(start_us, bool)
+        or isinstance(dur_us, bool)
+        or not isinstance(start_us, int)
+        or not isinstance(dur_us, int)
+        or start_us < 0
+        or dur_us <= 0
+    ):
+        return None
+    seg_start = start_us / 1_000_000.0
+    seg_end = (start_us + dur_us) / 1_000_000.0
+    best_phase: Optional[str] = None
+    best_overlap = 0.0
+    for item in vsegs:
+        if not isinstance(item, dict):
+            continue
+        ps = _finite_number(item.get("start_sec"))
+        pe = _finite_number(item.get("end_sec"))
+        if ps is None or pe is None or pe <= ps:
+            continue
+        overlap = min(seg_end, pe) - max(seg_start, ps)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            phase_raw = item.get("phase_type")
+            if isinstance(phase_raw, str) and phase_raw.strip():
+                best_phase = phase_raw.strip()
+    return best_phase
+
+
+def _segment_display_name(seg: dict[str, Any], seg_index: int) -> str:
+    name = seg.get("name")
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    raw_abs = seg.get("abs_path")
+    if isinstance(raw_abs, str) and raw_abs.strip():
+        return Path(raw_abs).name
+    return "片段#{}".format(seg_index)
+
+
+def _segment_stack_metadata(
+    seg: dict[str, Any],
+    seg_index: int,
+    record_index: dict[str, dict[str, Any]],
+    media_info: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    abs_path = seg.get("abs_path")
+    record = (
+        _lookup_motion_record(record_index, abs_path) if record_index else None
+    )
+    creation_time_raw = seg.get("creation_time")
+    if creation_time_raw is None and isinstance(record, dict):
+        creation_time_raw = record.get("creation_time")
+    if creation_time_raw is None and isinstance(media_info, dict):
+        meta = media_info.get(str(abs_path)) if abs_path is not None else None
+        if isinstance(meta, dict):
+            creation_time_raw = meta.get("creation_time")
+    phase_raw = seg.get("phase_type")
+    if not isinstance(phase_raw, str) or not phase_raw.strip():
+        phase_raw = None
+        if isinstance(record, dict):
+            rec_phase = record.get("phase_type")
+            if isinstance(rec_phase, str) and rec_phase.strip():
+                phase_raw = rec_phase.strip()
+            else:
+                phase_raw = _record_overlapping_phase(record, seg)
+    motion_raw = seg.get("motion")
+    if not isinstance(motion_raw, str) or not motion_raw.strip():
+        motion_raw = None
+        if isinstance(record, dict):
+            for key in ("motion", "motion_type", "motion_direction"):
+                candidate = record.get(key)
+                if isinstance(candidate, str) and candidate.strip():
+                    motion_raw = candidate.strip()
+                    break
+    orbit_direction = _orbit_direction_from_token(phase_raw)
+    if orbit_direction is None:
+        orbit_direction = _orbit_direction_from_token(motion_raw)
+    return {
+        "seg_index": seg_index,
+        "name": _segment_display_name(seg, seg_index),
+        "prefix": _extract_device_prefix(abs_path),
+        "creation_time": _parse_creation_time(creation_time_raw),
+        "orbit_direction": orbit_direction,
+        "target_start_us": seg.get("target_start_us"),
+    }
+
+
+def _emit_burst_stack_warning(
+    track_label: str,
+    run: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    names = "」「".join(item["name"] for item in run)
+    warnings.append(
+        "同机位连拍堆叠提示：{}的相邻可见片段「{}」疑似同设备短时连拍重拍"
+        "（相同文件名前缀 {}，creation_time 间隔均 < 120s），"
+        "建议去重并丰富景别与拍摄时段覆盖。".format(
+            track_label, names, run[0]["prefix"]
+        )
+    )
+
+
+def _emit_orbit_stack_warning(
+    track_label: str,
+    run: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    names = "」「".join(item["name"] for item in run)
+    direction = run[0]["orbit_direction"]
+    direction_text = {
+        "left": "（同向：逆时针/左环绕）",
+        "right": "（同向：顺时针/右环绕）",
+    }.get(direction, "")
+    warnings.append(
+        "同向环绕堆叠提示：{}的相邻可见片段「{}」均为同向 orbit 环绕运镜{}，"
+        "建议去重并丰富景别与拍摄时段覆盖。".format(
+            track_label, names, direction_text
+        )
+    )
+
+
+def _adjacent_stack_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    media_info: dict[str, dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    record_index = _build_motion_record_index(records) if records else {}
+    for track_index, track in enumerate(normalized_tracks):
+        if not isinstance(track, dict) or track.get("visible") is False:
+            continue
+        track_label = "第 {} 条视频轨（{}）".format(
+            track_index, track.get("name", "")
+        )
+        entries: list[tuple[int, dict[str, Any]]] = []
+        for seg_index, seg in enumerate(track.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("visible") is False:
+                continue
+            role_val = seg.get("role")
+            if isinstance(role_val, str):
+                role_key = role_val.strip().lower().replace(" ", "_")
+                if role_key in _BACKUP_ROLE_KEYS:
+                    continue
+            if not isinstance(seg.get("target_start_us"), int) or isinstance(
+                seg.get("target_start_us"), bool
+            ):
+                continue
+            entries.append((seg_index, seg))
+        entries.sort(key=lambda item: (item[1]["target_start_us"], item[0]))
+        metas = [
+            _segment_stack_metadata(seg, seg_index, record_index, media_info)
+            for seg_index, seg in entries
+        ]
+
+        burst_run: list[dict[str, Any]] = []
+        for meta in metas:
+            if not burst_run:
+                burst_run = [meta]
+                continue
+            prev = burst_run[-1]
+            chained = (
+                prev["prefix"] is not None
+                and meta["prefix"] is not None
+                and prev["prefix"] == meta["prefix"]
+                and prev["creation_time"] is not None
+                and meta["creation_time"] is not None
+                and abs(meta["creation_time"] - prev["creation_time"])
+                < _BURST_MAX_INTERVAL_SEC
+            )
+            if chained:
+                burst_run.append(meta)
+            else:
+                if len(burst_run) >= 2:
+                    _emit_burst_stack_warning(track_label, burst_run, warnings)
+                burst_run = [meta]
+        if len(burst_run) >= 2:
+            _emit_burst_stack_warning(track_label, burst_run, warnings)
+
+        orbit_run: list[dict[str, Any]] = []
+        for meta in metas:
+            if not orbit_run:
+                orbit_run = [meta]
+                continue
+            prev = orbit_run[-1]
+            chained = (
+                prev["orbit_direction"] is not None
+                and meta["orbit_direction"] is not None
+                and prev["orbit_direction"] == meta["orbit_direction"]
+            )
+            if chained:
+                orbit_run.append(meta)
+            else:
+                if len(orbit_run) >= 2:
+                    _emit_orbit_stack_warning(track_label, orbit_run, warnings)
+                orbit_run = [meta]
+        if len(orbit_run) >= 2:
+            _emit_orbit_stack_warning(track_label, orbit_run, warnings)
+
+
+def _loudness_scope_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    media_info: dict[str, dict[str, Any]],
+    loudness_doc: Any,
+    warnings: list[str],
+) -> None:
+    if loudness_doc is None:
+        return
+    if isinstance(loudness_doc, list):
+        docs = [item for item in loudness_doc if isinstance(item, dict)]
+    elif isinstance(loudness_doc, dict):
+        docs = [loudness_doc]
+    else:
+        return
+    if not docs:
+        return
+
+    has_trimmed_aroll = False
+    if normalized_tracks:
+        main_track = normalized_tracks[0]
+        if isinstance(main_track, dict):
+            for seg in main_track.get("segments") or []:
+                if not isinstance(seg, dict):
+                    continue
+                if seg.get("mute") is True or seg.get("visible") is False:
+                    continue
+                volume_val = _finite_number(seg.get("volume", 1.0))
+                if volume_val is not None and volume_val <= 0.0:
+                    continue
+                start_us = seg.get("source_start_us")
+                dur_us = seg.get("source_duration_us")
+                if not isinstance(start_us, int) or not isinstance(dur_us, int):
+                    continue
+                if start_us > 0:
+                    has_trimmed_aroll = True
+                    break
+                abs_path = seg.get("abs_path")
+                meta = media_info.get(str(abs_path)) if isinstance(media_info, dict) else None
+                if isinstance(meta, dict):
+                    media_dur = meta.get("duration_us")
+                    if isinstance(media_dur, int) and media_dur > 0 and dur_us < media_dur:
+                        has_trimmed_aroll = True
+                        break
+    if not has_trimmed_aroll:
+        return
+
+    bad_scopes: list[Any] = []
+    for doc in docs:
+        scope = doc.get("measurement_scope")
+        if scope in ("segment", "plan_segments"):
+            continue
+        segments = doc.get("segments")
+        if isinstance(segments, list) and segments:
+            seg_scopes = [
+                item.get("measurement_scope")
+                for item in segments
+                if isinstance(item, dict)
+            ]
+            if seg_scopes and all(
+                item in ("segment", "plan_segments") for item in seg_scopes
+            ):
+                continue
+        bad_scopes.append(scope)
+    if bad_scopes:
+        warnings.append(
+            "整片响度防呆提示：关联 loudness 报告仍是整片测量"
+            "（measurement_scope={!r}），但计划含已裁剪的未静音主轨 A-roll 片段；"
+            "请改为按截取区间分段测算（loudness.py --plan <edit_plan.json>）。".format(
+                bad_scopes[0]
+            )
+        )
+
+
+def resolve_report_documents(
+    plan_doc: Any,
+    *,
+    base_dir: Any = None,
+    motion_report: Any = None,
+    loudness_report: Any = None,
+) -> tuple[Any, Any, list[str]]:
+    """解析显式传入或计划顶层声明的 motion/loudness 报告，返回 (motion, loudness, warnings)。"""
+    effective_base = Path(base_dir) if base_dir is not None else Path.cwd()
+    warnings: list[str] = []
+    motion_ref = motion_report
+    loudness_ref = loudness_report
+    if isinstance(plan_doc, dict):
+        if motion_ref is None:
+            motion_ref = plan_doc.get("motion_report")
+        if loudness_ref is None:
+            loudness_ref = plan_doc.get("loudness_report")
+    motion_doc = _load_report_document(
+        motion_ref,
+        base_dir=effective_base,
+        label="关联 motion 报告",
+        warnings=warnings,
+    )
+    loudness_doc = _load_report_document(
+        loudness_ref,
+        base_dir=effective_base,
+        label="关联 loudness 报告",
+        warnings=warnings,
+    )
+    return motion_doc, loudness_doc, warnings
+
+
+def extract_motion_records(report_doc: Any) -> list[dict[str, Any]]:
+    """公开的 motion 报告记录提取入口（供 cli 复用）。"""
+    return _extract_motion_records(report_doc)
+
+
+def find_motion_record(
+    records: list[dict[str, Any]], raw_path: Any
+) -> Optional[dict[str, Any]]:
+    """按素材路径匹配 motion 报告记录（支持绝对路径与 basename 回退）。"""
+    return _lookup_motion_record(_build_motion_record_index(records), raw_path)
+
+
 def _resolve_media_path(raw_path: str, base_dir: Path) -> Path:
     candidate = Path(raw_path)
     if not candidate.is_absolute():
@@ -352,6 +1275,8 @@ def validate_edit_plan(
     *,
     media_prober: Any = None,
     base_dir: Any = None,
+    motion_report: Any = None,
+    loudness_report: Any = None,
 ) -> ValidationResult:
     """按 edit_plan.json v1.0 规范校验并返回归一化结果。"""
     errors: list[str] = []
@@ -401,6 +1326,13 @@ def validate_edit_plan(
 
     prober = media_prober if media_prober is not None else probe_media
     probe_cache: dict[str, dict[str, Any]] = {}
+
+    motion_doc, loudness_doc, report_warnings = resolve_report_documents(
+        plan_doc,
+        base_dir=effective_base,
+        motion_report=motion_report,
+        loudness_report=loudness_report,
+    )
 
     # a) schema_version
     if "schema_version" not in plan_doc:
@@ -806,6 +1738,10 @@ def validate_edit_plan(
                 else:
                     normalized_visible = True
 
+                analysis_fields = _normalize_analysis_fields(
+                    seg_raw, seg_label, warnings
+                )
+
                 has_scale, scale_val = _optional_number(
                     seg_raw, "scale", seg_label, errors
                 )
@@ -911,23 +1847,26 @@ def validate_edit_plan(
                     if end_us > total_end_us:
                         total_end_us = end_us
 
-                normalized_segments.append(
-                    {
-                        "abs_path": abs_path_key if abs_path_key is not None else "",
-                        "source_start_us": source_start,
-                        "source_duration_us": source_duration,
-                        "target_start_us": target_start,
-                        "target_duration_us": target_duration,
-                        "volume": normalized_volume,
-                        "mute": normalized_mute,
-                        "scale_x": float(norm_scale_x),
-                        "scale_y": float(norm_scale_y),
-                        "transform_x": float(norm_tx),
-                        "transform_y": float(norm_ty),
-                        "role": role,
-                        "visible": normalized_visible,
-                    }
-                )
+                normalized_segment: dict[str, Any] = {
+                    "abs_path": abs_path_key if abs_path_key is not None else "",
+                    "source_start_us": source_start,
+                    "source_duration_us": source_duration,
+                    "target_start_us": target_start,
+                    "target_duration_us": target_duration,
+                    "volume": normalized_volume,
+                    "mute": normalized_mute,
+                    "scale_x": float(norm_scale_x),
+                    "scale_y": float(norm_scale_y),
+                    "transform_x": float(norm_tx),
+                    "transform_y": float(norm_ty),
+                    "role": role,
+                    "visible": normalized_visible,
+                }
+                seg_name_raw = seg_raw.get("name")
+                if isinstance(seg_name_raw, str) and seg_name_raw.strip():
+                    normalized_segment["name"] = seg_name_raw
+                normalized_segment.update(analysis_fields)
+                normalized_segments.append(normalized_segment)
 
             # i) 同轨零重叠
             _check_overlap(
@@ -1084,6 +2023,18 @@ def validate_edit_plan(
             else 0.08
         )
 
+        if "visible" in sub_raw:
+            sub_visible_raw = sub_raw["visible"]
+            if not isinstance(sub_visible_raw, bool):
+                errors.append(
+                    "{} 的 visible 必须是布尔值（bool）".format(sub_label)
+                )
+                norm_sub_visible = True
+            else:
+                norm_sub_visible = sub_visible_raw
+        else:
+            norm_sub_visible = True
+
         if (
             sub_start is not None
             and sub_start >= 0
@@ -1106,10 +2057,22 @@ def validate_edit_plan(
                 "text_color": norm_text_color,
                 "border_color": norm_border_color,
                 "border_width": norm_border_width,
+                "visible": norm_sub_visible,
             }
         )
 
     _check_overlap(subtitle_timed, "字幕轨（subtitles）", errors)
+
+    # 顶层字幕整体显隐（可选 bool，默认 True）
+    if "subtitles_visible" in plan_doc:
+        subtitles_visible_raw = plan_doc["subtitles_visible"]
+        if not isinstance(subtitles_visible_raw, bool):
+            errors.append("subtitles_visible 必须是布尔值（bool）")
+            normalized_subtitles_visible = True
+        else:
+            normalized_subtitles_visible = subtitles_visible_raw
+    else:
+        normalized_subtitles_visible = True
 
     # refinements 可选透传
     refinements_raw = plan_doc.get("refinements", _MISSING)
@@ -1307,6 +2270,75 @@ def validate_edit_plan(
             "同镜头闭眼备胎（visible: false）与主出点右侧备用池。"
         )
 
+    # (e) 关联分析报告的非阻塞告警（motion 相位越界 / 旧缓存 Schema / 整片响度防呆）
+    warnings.extend(report_warnings)
+    motion_records = _extract_motion_records(motion_doc)
+    if motion_records:
+        _motion_schema_warnings(motion_records, warnings)
+        _motion_phase_warnings(normalized_tracks, motion_records, warnings)
+    _missing_motion_report_warning(plan_doc, motion_report, normalized_tracks, warnings)
+    _adjacent_stack_warnings(normalized_tracks, motion_records, media_info, warnings)
+    _loudness_scope_warnings(normalized_tracks, media_info, loudness_doc, warnings)
+
+    # (d) 运镜/运动衔接轻告警（非阻塞，绝不改变 ok=True）
+    for track_index, track in enumerate(normalized_tracks):
+        track_label = "第 {} 条视频轨（{}）".format(
+            track_index, track.get("name", "")
+        )
+        timed_visible_segments: list[tuple[int, dict[str, Any]]] = []
+        for seg_index, seg in enumerate(track.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("visible") is False:
+                continue
+            if not isinstance(seg.get("target_start_us"), int):
+                continue
+            timed_visible_segments.append((seg_index, seg))
+        timed_visible_segments.sort(
+            key=lambda item: (item[1]["target_start_us"], item[0])
+        )
+        for pair_index in range(1, len(timed_visible_segments)):
+            prev_index, prev_seg = timed_visible_segments[pair_index - 1]
+            cur_index, cur_seg = timed_visible_segments[pair_index]
+            prev_motion = _normalize_motion_token(prev_seg.get("motion"))
+            cur_motion = _normalize_motion_token(cur_seg.get("motion"))
+            prev_start_sec = round(prev_seg["target_start_us"] / 1000000.0, 3)
+            cur_start_sec = round(cur_seg["target_start_us"] / 1000000.0, 3)
+            if (
+                prev_motion is not None
+                and cur_motion is not None
+                and _MOTION_DIRECTION_OPPOSITES.get(prev_motion) == cur_motion
+            ):
+                warnings.append(
+                    "运镜衔接提示：{}的相邻可见片段（{}s 的片段 #{} 与 {}s 的片段 #{}）"
+                    "运镜方向相反（{} → {}），可能造成镜头硬撞，建议调整顺序或加入过渡。".format(
+                        track_label,
+                        prev_start_sec,
+                        prev_index,
+                        cur_start_sec,
+                        cur_index,
+                        prev_motion,
+                        cur_motion,
+                    )
+                )
+            prev_mag = _normalize_motion_token(prev_seg.get("motion_magnitude"))
+            cur_mag = _normalize_motion_token(cur_seg.get("motion_magnitude"))
+            if prev_mag in _STRONG_MOTION_MAGNITUDES and (
+                cur_mag == "static" or cur_motion == "static"
+            ):
+                warnings.append(
+                    "运动衔接提示：{}的相邻可见片段（{}s 的片段 #{} 运动幅度 {} → "
+                    "{}s 的片段 #{} 纯静 static），大幅运动急切纯静观感可能突兀，"
+                    "建议加入过渡或调整节奏。".format(
+                        track_label,
+                        prev_start_sec,
+                        prev_index,
+                        prev_mag,
+                        cur_start_sec,
+                        cur_index,
+                    )
+                )
+
     normalized_plan: dict[str, Any] = {
         "schema_version": normalized_version,
         "draft_name": normalized_draft_name,
@@ -1315,6 +2347,7 @@ def validate_edit_plan(
         "total_duration_us": total_end_us,
         "video_tracks": normalized_tracks,
         "subtitles": normalized_subtitles,
+        "subtitles_visible": normalized_subtitles_visible,
         "refinements": normalized_refinements,
         "export_range": normalized_export_range,
     }
@@ -1332,9 +2365,17 @@ def validate_or_raise(
     *,
     media_prober: Any = None,
     base_dir: Any = None,
+    motion_report: Any = None,
+    loudness_report: Any = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """校验计划；失败抛出 PlanValidationError，成功返回 (normalized_plan, media_info)。"""
-    result = validate_edit_plan(plan, media_prober=media_prober, base_dir=base_dir)
+    result = validate_edit_plan(
+        plan,
+        media_prober=media_prober,
+        base_dir=base_dir,
+        motion_report=motion_report,
+        loudness_report=loudness_report,
+    )
     if result.ok and result.normalized_plan is not None:
         return result.normalized_plan, result.media_info
     raise PlanValidationError(result.errors)
@@ -1364,6 +2405,9 @@ __all__ = [
     "linear_volume_to_db",
     "compute_landscape_fill_scale",
     "load_edit_plan",
+    "resolve_report_documents",
+    "extract_motion_records",
+    "find_motion_record",
     "validate_edit_plan",
     "validate_or_raise",
 ]
