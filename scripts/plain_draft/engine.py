@@ -66,6 +66,7 @@ __all__ = [
     "REQUIRED_TOP_LEVEL_KEYS",
     "REQUIRED_MATERIAL_KEYS",
     "PLATFORM_INFO",
+    "HANDOFF_MAP_FILENAME",
     "DraftBuildResult",
     "empty_materials",
     "base_clip",
@@ -76,6 +77,7 @@ __all__ = [
     "build_virtual_store",
     "build_agency_config",
     "build_draft_settings",
+    "build_handoff_map",
     "build_and_write_draft",
 ]
 
@@ -167,6 +169,8 @@ PLATFORM_INFO = {
 }
 
 _SUBTITLE_RENDER_INDEX = 14000000
+HANDOFF_MAP_FILENAME = "handoff_map.json"
+_BACKUP_ROLE_KEYS = frozenset({"backup_pool", "backup", "备用", "备选"})
 
 
 # ---------------------------------------------------------------- 结果数据类
@@ -188,6 +192,7 @@ class DraftBuildResult:
     unique_media_count: int
     verified: bool
     pending_refinements: list[dict[str, Any]] = field(default_factory=list)
+    handoff_map_path: Optional[Path] = None
 
 
 # ---------------------------------------------------------------- 纯构造辅助
@@ -1115,6 +1120,320 @@ def collect_pending_refinements(
     return pending
 
 
+def _handoff_role_is_backup(role: Any) -> bool:
+    if isinstance(role, str):
+        return role.strip().lower().replace(" ", "_") in _BACKUP_ROLE_KEYS
+    return False
+
+
+def _handoff_as_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return default
+    return value
+
+
+def _handoff_sec(value_us: int) -> float:
+    return round(float(value_us) / 1_000_000.0, 3)
+
+
+def build_handoff_map(
+    draft_content: dict[str, Any],
+    normalized_plan: dict[str, Any],
+    output_dir: Any,
+    *,
+    pending_refinements: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """构造明文交接地图（纯函数，不做磁盘 IO），供草稿转密文后精准定位。"""
+    export_range = normalized_plan.get("export_range")
+    export_range_info: Optional[dict[str, float]] = None
+    export_end_us: Optional[int] = None
+    if isinstance(export_range, dict):
+        er_start = _handoff_as_int(export_range.get("start_us"))
+        er_duration = _handoff_as_int(export_range.get("duration_us"))
+        if er_duration > 0:
+            export_end_us = er_start + er_duration
+            export_range_info = {
+                "start_sec": _handoff_sec(er_start),
+                "duration_sec": _handoff_sec(er_duration),
+                "end_sec": _handoff_sec(er_start + er_duration),
+            }
+
+    materials = draft_content.get("materials")
+    materials_dict = materials if isinstance(materials, dict) else {}
+    video_materials_by_id: dict[str, dict[str, Any]] = {}
+    for item in materials_dict.get("videos") or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            video_materials_by_id[item["id"]] = item
+    text_materials_by_id: dict[str, dict[str, Any]] = {}
+    for item in materials_dict.get("texts") or []:
+        if isinstance(item, dict) and isinstance(item.get("id"), str):
+            text_materials_by_id[item["id"]] = item
+
+    draft_tracks_raw = draft_content.get("tracks")
+    draft_tracks = draft_tracks_raw if isinstance(draft_tracks_raw, list) else []
+    draft_video_tracks = [
+        track
+        for track in draft_tracks
+        if isinstance(track, dict) and track.get("type") == "video"
+    ]
+
+    plan_tracks = normalized_plan.get("video_tracks")
+    plan_entries: list[tuple[int, dict[str, Any], list[Any]]] = []
+    if isinstance(plan_tracks, list):
+        for track_index, track in enumerate(plan_tracks):
+            if not isinstance(track, dict):
+                continue
+            segments = track.get("segments")
+            if not isinstance(segments, list):
+                segments = []
+            if track_index > 0 and len(segments) == 0:
+                continue
+            plan_entries.append((track_index, track, segments))
+
+    video_tracks_out: list[dict[str, Any]] = []
+    backup_segments: list[dict[str, Any]] = []
+    for pos, (track_index, plan_track, plan_segments) in enumerate(plan_entries):
+        draft_track = (
+            draft_video_tracks[pos]
+            if pos < len(draft_video_tracks)
+            else {}
+        )
+        draft_segments_raw = draft_track.get("segments")
+        draft_segments = (
+            draft_segments_raw if isinstance(draft_segments_raw, list) else []
+        )
+        raw_track_name = plan_track.get("name")
+        if isinstance(raw_track_name, str) and raw_track_name.strip():
+            track_name = raw_track_name
+        else:
+            raw_draft_name = draft_track.get("name")
+            if isinstance(raw_draft_name, str) and raw_draft_name.strip():
+                track_name = raw_draft_name
+            else:
+                track_name = "main" if track_index == 0 else "overlay_{}".format(track_index)
+        track_visible = plan_track.get("visible") is not False
+
+        segments_out: list[dict[str, Any]] = []
+        for seg_index, plan_seg in enumerate(plan_segments):
+            if not isinstance(plan_seg, dict):
+                continue
+            draft_seg = (
+                draft_segments[seg_index]
+                if seg_index < len(draft_segments)
+                and isinstance(draft_segments[seg_index], dict)
+                else {}
+            )
+            material_id = draft_seg.get("material_id")
+            if not isinstance(material_id, str):
+                material_id = None
+            material = video_materials_by_id.get(material_id, {}) if material_id else {}
+
+            raw_abs = plan_seg.get("abs_path")
+            if not isinstance(raw_abs, str) or not raw_abs.strip():
+                raw_abs = material.get("path")
+            path_posix = (
+                _posix_key(raw_abs)
+                if isinstance(raw_abs, str) and raw_abs.strip()
+                else ""
+            )
+            seg_name = plan_seg.get("name")
+            if not isinstance(seg_name, str) or not seg_name.strip():
+                material_name = material.get("material_name")
+                seg_name = (
+                    material_name
+                    if isinstance(material_name, str) and material_name.strip()
+                    else (Path(path_posix).name if path_posix else "片段#{}".format(seg_index))
+                )
+            role = plan_seg.get("role")
+            if not isinstance(role, str) or not role.strip():
+                role = "main" if track_index == 0 else "overlay"
+
+            src_range = (
+                draft_seg.get("source_timerange")
+                if isinstance(draft_seg.get("source_timerange"), dict)
+                else {}
+            )
+            tgt_range = (
+                draft_seg.get("target_timerange")
+                if isinstance(draft_seg.get("target_timerange"), dict)
+                else {}
+            )
+            source_start_us = _handoff_as_int(
+                plan_seg.get("source_start_us"),
+                _handoff_as_int(src_range.get("start")),
+            )
+            source_duration_us = _handoff_as_int(
+                plan_seg.get("source_duration_us"),
+                _handoff_as_int(src_range.get("duration")),
+            )
+            target_start_us = _handoff_as_int(
+                plan_seg.get("target_start_us"),
+                _handoff_as_int(tgt_range.get("start")),
+            )
+            target_duration_us = _handoff_as_int(
+                plan_seg.get("target_duration_us"),
+                _handoff_as_int(tgt_range.get("duration")),
+            )
+            is_backup = _handoff_role_is_backup(role) or (
+                export_end_us is not None and target_start_us >= export_end_us
+            )
+            volume_raw = plan_seg.get("volume", 1.0)
+            volume = (
+                float(volume_raw)
+                if isinstance(volume_raw, (int, float))
+                and not isinstance(volume_raw, bool)
+                else 1.0
+            )
+            bucket = plan_seg.get("bucket")
+            seg_out = {
+                "segment_index": seg_index,
+                "segment_id": draft_seg.get("id"),
+                "material_id": material_id,
+                "name": seg_name,
+                "path": path_posix,
+                "role": role,
+                "bucket": bucket,
+                "visible": bool(plan_seg.get("visible", True)),
+                "mute": bool(plan_seg.get("mute", False)),
+                "volume": volume,
+                "is_backup": bool(is_backup),
+                "source_start_sec": _handoff_sec(source_start_us),
+                "source_duration_sec": _handoff_sec(source_duration_us),
+                "source_end_sec": _handoff_sec(source_start_us + source_duration_us),
+                "target_start_sec": _handoff_sec(target_start_us),
+                "target_duration_sec": _handoff_sec(target_duration_us),
+                "target_end_sec": _handoff_sec(target_start_us + target_duration_us),
+            }
+            segments_out.append(seg_out)
+            if is_backup:
+                backup_segments.append(
+                    {
+                        "track_index": track_index,
+                        "track_name": track_name,
+                        "segment_index": seg_index,
+                        "segment_id": draft_seg.get("id"),
+                        "name": seg_name,
+                        "path": path_posix,
+                        "bucket": bucket,
+                        "target_start_sec": seg_out["target_start_sec"],
+                        "target_duration_sec": seg_out["target_duration_sec"],
+                    }
+                )
+        video_tracks_out.append(
+            {
+                "track_index": track_index,
+                "name": track_name,
+                "visible": track_visible,
+                "segments": segments_out,
+            }
+        )
+
+    subtitles_out: list[dict[str, Any]] = []
+    plan_subtitles_raw = normalized_plan.get("subtitles")
+    plan_subtitles = (
+        plan_subtitles_raw if isinstance(plan_subtitles_raw, list) else []
+    )
+    text_track_segments: list[dict[str, Any]] = []
+    for track in draft_tracks:
+        if isinstance(track, dict) and track.get("type") == "text":
+            raw_segments = track.get("segments")
+            if isinstance(raw_segments, list):
+                text_track_segments = [
+                    seg for seg in raw_segments if isinstance(seg, dict)
+                ]
+            break
+    for sub_index, draft_seg in enumerate(text_track_segments):
+        plan_sub = (
+            plan_subtitles[sub_index]
+            if sub_index < len(plan_subtitles)
+            and isinstance(plan_subtitles[sub_index], dict)
+            else {}
+        )
+        text = plan_sub.get("text")
+        if not isinstance(text, str) or not text:
+            material = text_materials_by_id.get(draft_seg.get("material_id"), {})
+            content = material.get("content")
+            if isinstance(content, str):
+                try:
+                    parsed_content = json.loads(content)
+                except (TypeError, ValueError):
+                    parsed_content = None
+                if (
+                    isinstance(parsed_content, dict)
+                    and isinstance(parsed_content.get("text"), str)
+                ):
+                    text = parsed_content["text"]
+        if not isinstance(text, str):
+            text = ""
+        tgt_range = (
+            draft_seg.get("target_timerange")
+            if isinstance(draft_seg.get("target_timerange"), dict)
+            else {}
+        )
+        start_us = _handoff_as_int(
+            tgt_range.get("start"),
+            _handoff_as_int(plan_sub.get("target_start_us")),
+        )
+        duration_us = _handoff_as_int(
+            tgt_range.get("duration"),
+            _handoff_as_int(plan_sub.get("target_duration_us")),
+        )
+        subtitles_out.append(
+            {
+                "subtitle_index": sub_index,
+                "segment_id": draft_seg.get("id"),
+                "text": text,
+                "visible": bool(
+                    plan_sub.get("visible", draft_seg.get("visible", True))
+                ),
+                "target_start_sec": _handoff_sec(start_us),
+                "target_duration_sec": _handoff_sec(duration_us),
+                "target_end_sec": _handoff_sec(start_us + duration_us),
+            }
+        )
+
+    canvas_config = draft_content.get("canvas_config")
+    canvas_raw = (
+        canvas_config if isinstance(canvas_config, dict) else {}
+    )
+    plan_canvas = normalized_plan.get("canvas")
+    plan_canvas_dict = plan_canvas if isinstance(plan_canvas, dict) else {}
+    canvas_out = {
+        "width": canvas_raw.get("width", plan_canvas_dict.get("width")),
+        "height": canvas_raw.get("height", plan_canvas_dict.get("height")),
+        "ratio": canvas_raw.get("ratio", plan_canvas_dict.get("ratio")),
+    }
+
+    raw_fps = draft_content.get("fps")
+    if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)):
+        raw_fps = normalized_plan.get("fps", 0.0)
+    total_duration_us = _handoff_as_int(
+        draft_content.get("duration"),
+        _handoff_as_int(normalized_plan.get("total_duration_us")),
+    )
+    if pending_refinements is None:
+        pending_out = collect_pending_refinements(normalized_plan)
+    else:
+        pending_out = [
+            dict(item) for item in pending_refinements if isinstance(item, dict)
+        ]
+
+    return {
+        "schema_version": "1.0",
+        "draft_name": draft_content.get("name"),
+        "draft_id": draft_content.get("id"),
+        "output_dir": Path(output_dir).resolve().as_posix(),
+        "canvas": canvas_out,
+        "fps": float(raw_fps),
+        "total_duration_sec": _handoff_sec(total_duration_us),
+        "export_range": export_range_info,
+        "video_tracks": video_tracks_out,
+        "subtitles": subtitles_out,
+        "backup_segments": backup_segments,
+        "pending_refinements": pending_out,
+    }
+
+
 def build_and_write_draft(
     plan: Any,
     *,
@@ -1225,6 +1544,10 @@ def build_and_write_draft(
             )
         verified = True
 
+    handoff_map = build_handoff_map(draft_content, normalized_plan, output_dir)
+    handoff_map_path = output_dir / HANDOFF_MAP_FILENAME
+    write_json(handoff_map_path, handoff_map)
+
     return DraftBuildResult(
         draft_name=unique_name,
         draft_id=draft_id,
@@ -1238,4 +1561,5 @@ def build_and_write_draft(
         unique_media_count=len(local_material_ids),
         verified=verified,
         pending_refinements=collect_pending_refinements(normalized_plan),
+        handoff_map_path=handoff_map_path,
     )

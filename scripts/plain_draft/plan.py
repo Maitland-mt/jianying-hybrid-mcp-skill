@@ -50,6 +50,25 @@ MAX_SCALE = 10.0
 MIN_TRANSFORM = -2.0
 MAX_TRANSFORM = 2.0
 DEFAULT_SUBTITLE_TRANSFORM_Y = -0.78
+EPS = 0.015
+COVERAGE_THRESHOLD = 0.70
+
+_VIDEO_EXTENSIONS = frozenset(
+    {
+        ".mp4",
+        ".mov",
+        ".mkv",
+        ".avi",
+        ".m4v",
+        ".webm",
+        ".flv",
+        ".wmv",
+        ".mts",
+        ".m2ts",
+        ".3gp",
+        ".ts",
+    }
+)
 
 ALLOWED_SEGMENT_KEYS = frozenset(
     {
@@ -1181,6 +1200,345 @@ def _loudness_scope_warnings(
         )
 
 
+def _iter_asr_refs(ref: Any) -> list[Any]:
+    """把单路径、路径列表或逗号分隔字符串展开为待加载项列表。"""
+    if ref is None:
+        return []
+    if isinstance(ref, str):
+        text = ref.strip()
+        if not text:
+            return []
+        if "," in text:
+            return [part.strip() for part in text.split(",") if part.strip()]
+        return [text]
+    if isinstance(ref, os.PathLike):
+        return [ref]
+    if isinstance(ref, (list, tuple)):
+        items: list[Any] = []
+        for item in ref:
+            if isinstance(item, str):
+                text = item.strip()
+                if not text:
+                    continue
+                if "," in text:
+                    items.extend(part.strip() for part in text.split(",") if part.strip())
+                else:
+                    items.append(text)
+            else:
+                items.append(item)
+        return items
+    return [ref]
+
+
+def _resolve_asr_report_documents(
+    plan_doc: Any,
+    *,
+    base_dir: Path,
+    asr_report: Any,
+    warnings: list[str],
+) -> list[dict[str, Any]]:
+    """解析显式传入或计划顶层声明的 ASR 报告，返回报告文档列表（非阻塞）。"""
+    ref = asr_report
+    if ref is None and isinstance(plan_doc, dict):
+        if plan_doc.get("asr_report") is not None:
+            ref = plan_doc.get("asr_report")
+        elif plan_doc.get("asr_reports") is not None:
+            ref = plan_doc.get("asr_reports")
+    docs: list[dict[str, Any]] = []
+    for item in _iter_asr_refs(ref):
+        loaded = _load_report_document(
+            item,
+            base_dir=base_dir,
+            label="关联 ASR 报告",
+            warnings=warnings,
+        )
+        if isinstance(loaded, dict):
+            docs.append(loaded)
+        elif isinstance(loaded, list):
+            for sub in loaded:
+                if isinstance(sub, dict):
+                    docs.append(sub)
+    return docs
+
+
+def _parse_asr_word_entry(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return None
+    start = _finite_number(raw.get("start_sec"))
+    if start is None:
+        start = _finite_number(raw.get("start"))
+    end = _finite_number(raw.get("end_sec"))
+    if end is None:
+        end = _finite_number(raw.get("end"))
+    if start is None or end is None or end <= start:
+        return None
+    word = raw.get("word")
+    if not isinstance(word, str):
+        word = str(word) if word is not None else ""
+    return {"word": word, "start_sec": start, "end_sec": end}
+
+
+def _extract_asr_words(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """展平 segments[].words 与顶层 words，按时间去重排序。"""
+    words: list[dict[str, Any]] = []
+    segments = report.get("segments")
+    if isinstance(segments, list):
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            raw_words = seg.get("words")
+            if isinstance(raw_words, list):
+                for raw_word in raw_words:
+                    parsed = _parse_asr_word_entry(raw_word)
+                    if parsed is not None:
+                        words.append(parsed)
+    top_words = report.get("words")
+    if isinstance(top_words, list):
+        for raw_word in top_words:
+            parsed = _parse_asr_word_entry(raw_word)
+            if parsed is not None:
+                words.append(parsed)
+    seen: set[tuple[Any, ...]] = set()
+    unique: list[dict[str, Any]] = []
+    for item in sorted(words, key=lambda w: (w["start_sec"], w["end_sec"])):
+        key = (
+            item["word"],
+            round(item["start_sec"], 4),
+            round(item["end_sec"], 4),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
+
+
+def _asr_report_keys(report: dict[str, Any]) -> set[str]:
+    keys: set[str] = set()
+    for field in (
+        "path",
+        "media_path",
+        "source_path",
+        "source",
+        "audio_path",
+        "video_path",
+        "file",
+        "input",
+        "audio",
+        "name",
+    ):
+        raw = report.get(field)
+        if isinstance(raw, str) and raw.strip():
+            keys.update(_path_match_keys(raw))
+    return keys
+
+
+def _is_backup_role(role_val: Any) -> bool:
+    if isinstance(role_val, str):
+        return role_val.strip().lower().replace(" ", "_") in _BACKUP_ROLE_KEYS
+    return False
+
+
+def _asr_cut_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    asr_docs: list[dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    if not asr_docs:
+        return
+    parsed_docs: list[dict[str, Any]] = []
+    for doc in asr_docs:
+        if not isinstance(doc, dict):
+            continue
+        parsed_docs.append(
+            {"words": _extract_asr_words(doc), "keys": _asr_report_keys(doc)}
+        )
+    if not parsed_docs:
+        return
+    for track_index, track in enumerate(normalized_tracks):
+        if not isinstance(track, dict) or track.get("visible") is False:
+            continue
+        for seg_index, seg in enumerate(track.get("segments") or []):
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("visible") is False:
+                continue
+            if _is_backup_role(seg.get("role")):
+                continue
+            if seg.get("mute") is True:
+                continue
+            volume_val = _finite_number(seg.get("volume", 1.0))
+            if volume_val is not None and volume_val <= 0.0:
+                continue
+            start_us = seg.get("source_start_us")
+            dur_us = seg.get("source_duration_us")
+            if (
+                isinstance(start_us, bool)
+                or isinstance(dur_us, bool)
+                or not isinstance(start_us, int)
+                or not isinstance(dur_us, int)
+                or start_us < 0
+                or dur_us <= 0
+            ):
+                continue
+            seg_start = start_us / 1_000_000.0
+            seg_end = (start_us + dur_us) / 1_000_000.0
+            seg_keys = set(_path_match_keys(seg.get("abs_path")))
+            matched_docs: list[dict[str, Any]] = []
+            if seg_keys:
+                for info in parsed_docs:
+                    if info["keys"] and (seg_keys & info["keys"]):
+                        matched_docs.append(info)
+            if not matched_docs:
+                for info in parsed_docs:
+                    if not info["keys"]:
+                        matched_docs.append(info)
+            if not matched_docs:
+                continue
+            seg_name = _segment_display_name(seg, seg_index)
+            seen_cuts: set[tuple[Any, ...]] = set()
+            for info in matched_docs:
+                for word in info["words"]:
+                    w_start = word["start_sec"]
+                    w_end = word["end_sec"]
+                    for cut_label, cut in (("入点", seg_start), ("出点", seg_end)):
+                        if w_start + EPS < cut < w_end - EPS:
+                            key = (
+                                cut_label,
+                                round(w_start, 3),
+                                round(w_end, 3),
+                                word["word"],
+                            )
+                            if key in seen_cuts:
+                                continue
+                            seen_cuts.add(key)
+                            warnings.append(
+                                "ASR 吃字提示：片段「{}」（第 {} 条视频轨第 {} 段）"
+                                "源{} {:.3f}s 切在词「{}」（{:.3f}–{:.3f}s）内部，"
+                                "可能吃字；建议执行 `python scripts/plain_draft/cli.py "
+                                "snap <原计划> --out <新计划> --asr-report <报告>` "
+                                "自动修边防吃字。".format(
+                                    seg_name,
+                                    track_index,
+                                    seg_index,
+                                    cut_label,
+                                    cut,
+                                    word["word"],
+                                    w_start,
+                                    w_end,
+                                )
+                            )
+
+
+def _count_video_files_in_dir(directory: Any) -> int:
+    if not isinstance(directory, (str, os.PathLike)):
+        return 0
+    text = str(directory).strip()
+    if not text:
+        return 0
+    try:
+        root = Path(text)
+        if not root.is_dir():
+            return 0
+        count = 0
+        for entry in root.rglob("*"):
+            try:
+                if entry.is_file() and entry.suffix.lower() in _VIDEO_EXTENSIONS:
+                    count += 1
+            except OSError:
+                continue
+        return count
+    except OSError:
+        return 0
+
+
+def _motion_coverage_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    motion_doc: Any,
+    motion_records: list[dict[str, Any]],
+    warnings: list[str],
+    *,
+    base_dir: Path,
+) -> None:
+    if not motion_records:
+        return
+    valid_records = [
+        record
+        for record in motion_records
+        if isinstance(record, dict) and not record.get("error")
+    ]
+    index = _build_motion_record_index(valid_records)
+
+    plan_media: list[str] = []
+    seen_keys: set[str] = set()
+    for track in normalized_tracks:
+        if not isinstance(track, dict) or track.get("visible") is False:
+            continue
+        for seg in track.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            if seg.get("visible") is False:
+                continue
+            if _is_backup_role(seg.get("role")):
+                continue
+            raw_abs = seg.get("abs_path")
+            keys = _path_match_keys(raw_abs)
+            if not keys:
+                continue
+            canonical = keys[0]
+            if canonical in seen_keys:
+                continue
+            seen_keys.add(canonical)
+            plan_media.append(raw_abs)
+
+    if plan_media:
+        matched_plan = sum(
+            1 for raw_abs in plan_media if _lookup_motion_record(index, raw_abs) is not None
+        )
+        plan_coverage = matched_plan / len(plan_media)
+        if plan_coverage < COVERAGE_THRESHOLD:
+            warnings.append(
+                "Motion 扫描覆盖率提示：计划可见正片引用的 {} 个素材中仅 {} 个在 "
+                "motion 报告中命中，覆盖率 {:.1f}% < {:.0f}%；请勿跳过全量 "
+                "`python scripts/brain/motion.py scan-dir <素材目录>` 扫描。".format(
+                    len(plan_media),
+                    matched_plan,
+                    plan_coverage * 100.0,
+                    COVERAGE_THRESHOLD * 100.0,
+                )
+            )
+
+    pool_total: Optional[int] = None
+    directory: Any = None
+    if isinstance(motion_doc, dict):
+        pool_total = _positive_int_from_media(motion_doc.get("pool_total"))
+        if pool_total is None:
+            pool_total = _positive_int_from_media(motion_doc.get("total_videos"))
+        directory = motion_doc.get("directory")
+    if pool_total is None and isinstance(directory, (str, os.PathLike)):
+        dir_text = str(directory).strip()
+        if dir_text:
+            dir_path = Path(dir_text)
+            if not dir_path.is_absolute():
+                dir_path = base_dir / dir_path
+            dir_video_count = _count_video_files_in_dir(dir_path)
+            if dir_video_count > 0:
+                pool_total = dir_video_count
+    if pool_total is not None and pool_total > 0:
+        pool_coverage = len(motion_records) / pool_total
+        if pool_coverage < COVERAGE_THRESHOLD:
+            warnings.append(
+                "Motion 扫描覆盖率提示：motion 报告仅扫描 {} 个素材 / 素材池共 {} 个，"
+                "覆盖率 {:.1f}% < {:.0f}%；请勿跳过全量 "
+                "`python scripts/brain/motion.py scan-dir <素材目录>` 扫描。".format(
+                    len(motion_records),
+                    pool_total,
+                    pool_coverage * 100.0,
+                    COVERAGE_THRESHOLD * 100.0,
+                )
+            )
+
+
 def resolve_report_documents(
     plan_doc: Any,
     *,
@@ -1277,6 +1635,7 @@ def validate_edit_plan(
     base_dir: Any = None,
     motion_report: Any = None,
     loudness_report: Any = None,
+    asr_report: Any = None,
 ) -> ValidationResult:
     """按 edit_plan.json v1.0 规范校验并返回归一化结果。"""
     errors: list[str] = []
@@ -1865,6 +2224,9 @@ def validate_edit_plan(
                 seg_name_raw = seg_raw.get("name")
                 if isinstance(seg_name_raw, str) and seg_name_raw.strip():
                     normalized_segment["name"] = seg_name_raw
+                bucket_raw = seg_raw.get("bucket")
+                if isinstance(bucket_raw, str) and bucket_raw.strip():
+                    normalized_segment["bucket"] = bucket_raw
                 normalized_segment.update(analysis_fields)
                 normalized_segments.append(normalized_segment)
 
@@ -2279,6 +2641,20 @@ def validate_edit_plan(
     _missing_motion_report_warning(plan_doc, motion_report, normalized_tracks, warnings)
     _adjacent_stack_warnings(normalized_tracks, motion_records, media_info, warnings)
     _loudness_scope_warnings(normalized_tracks, media_info, loudness_doc, warnings)
+    _motion_coverage_warnings(
+        normalized_tracks,
+        motion_doc,
+        motion_records,
+        warnings,
+        base_dir=effective_base,
+    )
+    asr_docs = _resolve_asr_report_documents(
+        plan_doc,
+        base_dir=effective_base,
+        asr_report=asr_report,
+        warnings=warnings,
+    )
+    _asr_cut_warnings(normalized_tracks, asr_docs, warnings)
 
     # (d) 运镜/运动衔接轻告警（非阻塞，绝不改变 ok=True）
     for track_index, track in enumerate(normalized_tracks):
@@ -2367,6 +2743,7 @@ def validate_or_raise(
     base_dir: Any = None,
     motion_report: Any = None,
     loudness_report: Any = None,
+    asr_report: Any = None,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """校验计划；失败抛出 PlanValidationError，成功返回 (normalized_plan, media_info)。"""
     result = validate_edit_plan(
@@ -2375,6 +2752,7 @@ def validate_or_raise(
         base_dir=base_dir,
         motion_report=motion_report,
         loudness_report=loudness_report,
+        asr_report=asr_report,
     )
     if result.ok and result.normalized_plan is not None:
         return result.normalized_plan, result.media_info
@@ -2396,6 +2774,8 @@ __all__ = [
     "MIN_TRANSFORM",
     "MAX_TRANSFORM",
     "DEFAULT_SUBTITLE_TRANSFORM_Y",
+    "EPS",
+    "COVERAGE_THRESHOLD",
     "ALLOWED_SEGMENT_KEYS",
     "ALLOWED_SUBTITLE_KEYS",
     "ALLOWED_EXPORT_RANGE_KEYS",

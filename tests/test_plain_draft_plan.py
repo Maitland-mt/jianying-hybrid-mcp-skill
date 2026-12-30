@@ -432,6 +432,224 @@ class TestPlanReportWarnings(unittest.TestCase):
         self.assertTrue(res.ok, res.errors)
         self.assertIn("同向环绕堆叠提示", "\n".join(res.warnings))
 
+    def _add_media(self, name: str) -> None:
+        media = self.tmp / name
+        media.write_bytes(b"fake-video")
+        self.infos[str(media.resolve())] = {
+            "duration_us": 5_000_000,
+            "width": 1080,
+            "height": 1920,
+            "has_audio": True,
+            "fps": 30.0,
+            "file_size_bytes": 10,
+        }
+
+    def _clean_motion_record(self, path: str = "clip.mp4") -> dict:
+        return {
+            "path": path,
+            "duration": 5.0,
+            "skipped_long": False,
+            "skipped_excluded": False,
+            "stability_score": 88.0,
+            "backlit_underexposed": False,
+            "virtual_segments": [
+                {
+                    "phase_type": "static",
+                    "start_sec": 0.0,
+                    "end_sec": 5.0,
+                    "safe_start_sec": 0.28,
+                    "safe_end_sec": 4.72,
+                    "exposure_rank": 1,
+                    "stability_score": 90.0,
+                    "is_complete_motion": False,
+                }
+            ],
+        }
+
+    def test_asr_cut_word_warn_non_blocking(self) -> None:
+        plan = _make_plan(
+            {
+                "source_start_us": 1_000_000,
+                "source_duration_us": 2_000_000,
+            }
+        )
+        asr_doc = {
+            "path": "clip.mp4",
+            "segments": [
+                {"words": [{"word": "你好", "start_sec": 0.95, "end_sec": 1.05}]}
+            ],
+            "words": [{"word": "世界", "start": 2.95, "end": 3.05}],
+        }
+        result = self._validate(plan, asr_report=asr_doc)
+        self.assertTrue(result.ok, result.errors)
+        joined = "\n".join(result.warnings)
+        self.assertIn("ASR 吃字提示", joined)
+        self.assertIn("测试镜头", joined)
+        self.assertIn("入点", joined)
+        self.assertIn("出点", joined)
+        self.assertIn("你好", joined)
+        self.assertIn("世界", joined)
+        self.assertIn("snap", joined)
+        self.assertIn("--asr-report", joined)
+
+        asr_path = self._write_json("asr_report.json", asr_doc)
+        plan_with_top = dict(plan)
+        plan_with_top["asr_report"] = str(asr_path)
+        top_result = self._validate(plan_with_top)
+        self.assertTrue(top_result.ok, top_result.errors)
+        self.assertIn("ASR 吃字提示", "\n".join(top_result.warnings))
+
+        path_result = self._validate(plan, asr_report=str(asr_path))
+        self.assertTrue(path_result.ok, path_result.errors)
+        self.assertIn("ASR 吃字提示", "\n".join(path_result.warnings))
+
+    def test_asr_aligned_boundary_and_muted_backup_no_warn(self) -> None:
+        aligned_doc = {
+            "path": "clip.mp4",
+            "words": [
+                {"word": "甲", "start_sec": 1.0, "end_sec": 1.5},
+                {"word": "乙", "start_sec": 2.5, "end_sec": 3.0},
+            ],
+        }
+        aligned_plan = _make_plan(
+            {
+                "source_start_us": 1_000_000,
+                "source_duration_us": 2_000_000,
+            }
+        )
+        result = self._validate(aligned_plan, asr_report=aligned_doc)
+        self.assertTrue(result.ok, result.errors)
+        self.assertNotIn("ASR 吃字提示", "\n".join(result.warnings))
+
+        cut_doc = {
+            "path": "clip.mp4",
+            "words": [{"word": "吃字词", "start_sec": 0.95, "end_sec": 1.05}],
+        }
+        muted_plan = _make_plan(
+            {
+                "source_start_us": 1_000_000,
+                "source_duration_us": 2_000_000,
+                "mute": True,
+            }
+        )
+        muted_result = self._validate(muted_plan, asr_report=cut_doc)
+        self.assertTrue(muted_result.ok, muted_result.errors)
+        self.assertNotIn("ASR 吃字提示", "\n".join(muted_result.warnings))
+
+        backup_plan = _make_plan(
+            {
+                "source_start_us": 1_000_000,
+                "source_duration_us": 2_000_000,
+                "role": "backup_pool",
+            }
+        )
+        backup_result = self._validate(backup_plan, asr_report=cut_doc)
+        self.assertTrue(backup_result.ok, backup_result.errors)
+        self.assertNotIn("ASR 吃字提示", "\n".join(backup_result.warnings))
+
+    def test_motion_coverage_low_warn_non_blocking(self) -> None:
+        self._add_media("clip2.mp4")
+        two_clip_plan = {
+            "schema_version": "1.0",
+            "draft_name": "coverage_plan",
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 30,
+            "video_tracks": [
+                {
+                    "name": "main",
+                    "segments": [
+                        {
+                            "path": "clip.mp4",
+                            "source_start_us": 500_000,
+                            "source_duration_us": 1_000_000,
+                            "target_start_us": 0,
+                        },
+                        {
+                            "path": "clip2.mp4",
+                            "source_start_us": 500_000,
+                            "source_duration_us": 1_000_000,
+                            "target_start_us": 1_000_000,
+                        },
+                    ],
+                }
+            ],
+            "subtitles": [],
+        }
+        result = self._validate(
+            two_clip_plan,
+            motion_report={"items": [self._clean_motion_record("clip.mp4")]},
+        )
+        self.assertTrue(result.ok, result.errors)
+        joined = "\n".join(result.warnings)
+        self.assertIn("Motion 扫描覆盖率提示", joined)
+        self.assertIn("50.0%", joined)
+        self.assertIn("scan-dir", joined)
+
+        single_plan = _make_plan(
+            {
+                "source_start_us": 500_000,
+                "source_duration_us": 1_000_000,
+            }
+        )
+        pool_result = self._validate(
+            single_plan,
+            motion_report={
+                "pool_total": 10,
+                "items": [self._clean_motion_record("clip.mp4")],
+            },
+        )
+        self.assertTrue(pool_result.ok, pool_result.errors)
+        pool_joined = "\n".join(pool_result.warnings)
+        self.assertIn("Motion 扫描覆盖率提示", pool_joined)
+        self.assertIn("素材池共 10 个", pool_joined)
+        self.assertIn("10.0%", pool_joined)
+
+        pool_dir = self.tmp / "pool_dir"
+        pool_dir.mkdir()
+        for index in range(10):
+            (pool_dir / "pool_{:02d}.mp4".format(index)).write_bytes(b"fake")
+        dir_result = self._validate(
+            single_plan,
+            motion_report={
+                "directory": str(pool_dir),
+                "items": [self._clean_motion_record("clip.mp4")],
+            },
+        )
+        self.assertTrue(dir_result.ok, dir_result.errors)
+        self.assertIn(
+            "素材池共 10 个", "\n".join(dir_result.warnings)
+        )
+
+    def test_motion_coverage_high_no_warn_and_missing_dir_safe(self) -> None:
+        single_plan = _make_plan(
+            {
+                "source_start_us": 500_000,
+                "source_duration_us": 1_000_000,
+            }
+        )
+        records = [self._clean_motion_record("clip.mp4")] + [
+            self._clean_motion_record("other_{}.mp4".format(index))
+            for index in range(6)
+        ]
+        result = self._validate(
+            single_plan,
+            motion_report={"pool_total": 10, "items": records},
+        )
+        self.assertTrue(result.ok, result.errors)
+        self.assertNotIn("Motion 扫描覆盖率提示", "\n".join(result.warnings))
+
+        missing_dir_result = self._validate(
+            single_plan,
+            motion_report={
+                "directory": str(self.tmp / "no_such_pool_dir"),
+                "items": [self._clean_motion_record("clip.mp4")],
+            },
+        )
+        self.assertTrue(missing_dir_result.ok, missing_dir_result.errors)
+        self.assertNotIn(
+            "Motion 扫描覆盖率提示", "\n".join(missing_dir_result.warnings)
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

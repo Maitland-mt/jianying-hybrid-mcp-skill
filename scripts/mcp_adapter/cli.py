@@ -2,14 +2,17 @@
 # -*- coding: utf-8 -*-
 """剪映 MCP 引擎 2 极简一行 CLI（纯 Python 标准库）。
 
-三个子命令：
+五个子命令：
 - estimate：纯本地 0 积分预估（历史口径：零历史单轮防抖约 18 分、
   零历史单轮批量调光 1–12 参数约 24 分、同项目续聊约 38+ 分），不连接剪映；
 - polish：零历史单轮批量合并下发单素材右侧「调节」调光；防抖因剪映 12.1+
-  MCP 对自研明文草稿会稳定触发 video_stable matrix path escapes the draft root，
-  v0.3.0 暂禁通过引擎 2 下发，任何防抖请求（--stabilize-level 或 spec-json 中的
-  stabilize_level）都会前置拦截并提示在剪映客户端右侧面板手动开启「防抖 → 推荐」；
-  未传 --confirm 且非 --dry-run 时安全拒绝；
+  Agent 内部 draft algo video-stabilize 平台限制（err_code: -100147，
+  video_stable matrix path escapes the draft root）继续前置拦截，任何防抖请求
+  （--stabilize-level 或 spec-json 中的 stabilize_level）都会前置拦截并提示在
+  剪映客户端右侧面板手动开启「防抖 → 推荐」；未传 --confirm 且非 --dry-run 时安全拒绝；
+- edit：对已存在的密文草稿执行受控中途原地续剪（局部换镜/删除/修剪入出点/
+  顶部 10%–20% 避脸花字标题），零历史单轮合并下发；未传 --confirm 且非 --dry-run 时安全拒绝；
+- append-broll：对密文老稿追加 B-roll（路线 1 ≤10 条 / >10 条或追求 0 积分前置拦截引导路线 3）；
 - export：0 积分静默导出，调用 workflows.run_zero_credit_export，仍必过人工
   确认门禁；未传 --confirm 且非 --dry-run 时安全拒绝。
 
@@ -60,6 +63,16 @@ __all__ = [
 CREDITS_STABILIZE_SINGLE_ROUND = "约 18 积分（零历史单轮防抖）"
 CREDITS_ADJUST_BATCH_SINGLE_ROUND = "约 24 积分（零历史单轮批量调光 1–12 参数）"
 CREDITS_REUSE_SESSION = "约 38+ 积分（同项目续聊复用会话，触发上下文税）"
+CREDITS_EDIT_SINGLE_ROUND = (
+    "约 50～80 积分（零历史单轮中途原地续剪，最终以剪映客户端扣费为准）"
+)
+CREDITS_BROLL_ROUTE_1 = (
+    "约 50～80 积分（零历史单轮追加 B-roll，最终以剪映客户端扣费为准）"
+)
+STABILIZE_PLATFORM_LIMIT_NOTE = (
+    "剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+    "video_stable matrix path escapes the draft root）"
+)
 
 ESTIMATE_TIERS = {
     "zero_history_single_round_stabilize": CREDITS_STABILIZE_SINGLE_ROUND,
@@ -801,7 +814,8 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
         )
         advice = [
             "防抖单测约 18 分，批量调光 1–12 参数实测约 24 分；合并单轮下发可避免 38+ 分会话税。",
-            "v0.3.0 已暂禁通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
+            f"防抖说明：{STABILIZE_PLATFORM_LIMIT_NOTE}，已禁止通过引擎 2 下发防抖，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
             "引擎 2 仅保留单素材调光与 0 积分静默导出。",
             f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}。",
         ]
@@ -809,9 +823,9 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
         scenario = "zero_history_single_round_stabilize"
         estimated = CREDITS_STABILIZE_SINGLE_ROUND
         advice = [
-            "以上为 V0.3-P0 历史实测口径；v0.3.0 已暂禁通过引擎 2 下发防抖"
-            "（剪映 12.1+ 明文草稿会触发 video_stable matrix path escapes the draft root），"
-            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
+            "以上为 V0.3-P0 历史实测口径；v0.3.1 结论 B 已实锤防抖报错属于 "
+            f"{STABILIZE_PLATFORM_LIMIT_NOTE}，非我方明文路径字段问题，"
+            "已禁止通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
         ]
     elif args.adjust:
         scenario = "zero_history_single_round_batch_adjust"
@@ -827,7 +841,8 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
         )
         advice = [
             "优先零历史单轮批量合并下发；同项目多轮续聊约 38+ 分，应尽量避免。",
-            "v0.3.0 已暂禁通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
+            f"防抖说明：{STABILIZE_PLATFORM_LIMIT_NOTE}，已禁止通过引擎 2 下发防抖，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
             "引擎 2 仅保留单素材调光与 0 积分静默导出。",
             f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}。",
         ]
@@ -905,7 +920,9 @@ def _cmd_polish(
             "notes": [
                 "纯预览模式：未连接剪映 MCP、未消耗积分。",
                 "真正提交时必须显式传入 --confirm，并仍会经过客户端人工确认门禁。",
-                "v0.3.0 已暂禁通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
+                "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+                "video_stable matrix path escapes the draft root），已禁止通过引擎 2 下发，"
+                "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
             ],
         }
         if args.json:
@@ -924,7 +941,11 @@ def _cmd_polish(
         )
         print(f"积分预估（V0.3-P0 实测口径）：{estimated}")
         print(f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}")
-        print("防抖说明：v0.3.0 暂禁通过引擎 2 下发，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。")
+        print(
+            "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root），已禁止通过引擎 2 下发，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。"
+        )
         print("导演提示词（已注入禁抽帧复核/禁新建滤镜层调节层/禁改其他片段入出点/禁报错反复重试）：")
         print(director_prompt)
         print(workflows.VISUAL_VERIFY_REMINDER)
@@ -1015,7 +1036,9 @@ def _cmd_polish(
         "notes": [
             "零历史单轮批量合并下发：全部调光已合并为同一条导演提示词，"
             "仅提交 1 次 open_and_submit_task。",
-            "v0.3.0 已暂禁通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
+            "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root），已禁止通过引擎 2 下发，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。",
             "实际扣分以剪映客户端显示为准。",
         ],
     }
@@ -1033,7 +1056,11 @@ def _cmd_polish(
     )
     print(f"积分预估（V0.3-P0 实测口径）：{estimated}")
     print(f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}")
-    print("防抖说明：v0.3.0 暂禁通过引擎 2 下发，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。")
+    print(
+        "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+        "video_stable matrix path escapes the draft root），已禁止通过引擎 2 下发，"
+        "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。"
+    )
     if isinstance(task_result, dict):
         task_id = task_result.get("taskId") or task_result.get("task_id")
         if task_id:
@@ -1256,16 +1283,563 @@ def _cmd_export(
 
 
 # ---------------------------------------------------------------------------
+# 子命令：edit（密文草稿受控中途原地续剪）
+# ---------------------------------------------------------------------------
+
+
+def _load_edit_operations(args: argparse.Namespace) -> list[dict[str, Any]]:
+    locator: dict[str, Any] = {}
+    if args.track_index is not None:
+        locator["track_index"] = args.track_index
+    if args.segment_index is not None:
+        locator["segment_index"] = args.segment_index
+    if args.segment_id is not None:
+        locator["segment_id"] = args.segment_id
+    shortcut_used = (
+        any(
+            value is not None
+            for value in (
+                args.replace_target,
+                args.replace_with,
+                args.source_start,
+                args.source_duration,
+                args.delete_target,
+                args.add_title,
+                args.title_start,
+                args.title_duration,
+                args.title_style,
+                args.track_index,
+                args.segment_index,
+                args.segment_id,
+            )
+        )
+        or bool(args.ripple)
+    )
+    if args.spec_json is not None:
+        if shortcut_used:
+            raise CliError(
+                "--spec-json 与单条快捷参数（--replace-target/--delete-target/"
+                "--add-title 等）不能同时使用"
+            )
+        data = _load_spec_json(args.spec_json)
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            items = data.get("operations")
+            if not isinstance(items, list):
+                raise CliError(
+                    "--spec-json 需为操作列表，或包含 operations 列表的对象"
+                )
+        else:
+            raise CliError("--spec-json 需为操作列表，或包含 operations 列表的对象")
+        if not items:
+            raise CliError("--spec-json 至少需要包含 1 条操作")
+        return items
+
+    operations: list[dict[str, Any]] = []
+    if (
+        args.replace_target is not None
+        or args.replace_with is not None
+        or args.source_start is not None
+        or args.source_duration is not None
+    ):
+        if not args.replace_target or not args.replace_with:
+            raise CliError(
+                "换镜快捷参数必须同时提供 --replace-target 与 --replace-with"
+            )
+        op: dict[str, Any] = {
+            "op": "replace_clip",
+            "clip_desc": args.replace_target,
+            "replacement_path": args.replace_with,
+            **locator,
+        }
+        if args.source_start is not None:
+            op["source_start_sec"] = args.source_start
+        if args.source_duration is not None:
+            op["source_duration_sec"] = args.source_duration
+        operations.append(op)
+    if args.delete_target is not None or args.ripple:
+        if not args.delete_target:
+            raise CliError("删除快捷参数必须提供 --delete-target")
+        operations.append(
+            {
+                "op": "delete_clip",
+                "clip_desc": args.delete_target,
+                "ripple": bool(args.ripple),
+                **locator,
+            }
+        )
+    if (
+        args.add_title is not None
+        or args.title_start is not None
+        or args.title_duration is not None
+    ):
+        if (
+            not args.add_title
+            or args.title_start is None
+            or args.title_duration is None
+        ):
+            raise CliError(
+                "标题快捷参数必须同时提供 --add-title、--title-start 与 --title-duration"
+            )
+        title_op: dict[str, Any] = {
+            "op": "add_title",
+            "text": args.add_title,
+            "target_start_sec": args.title_start,
+            "duration_sec": args.title_duration,
+            "top_margin_pct": args.title_top_pct,
+        }
+        if args.title_style:
+            title_op["style_hint"] = args.title_style
+        operations.append(title_op)
+    if not operations:
+        raise CliError(
+            "请提供 --spec-json，或使用 --replace-target/--replace-with、"
+            "--delete-target、--add-title 等快捷参数"
+        )
+    return operations
+
+
+def _cmd_edit(
+    args: argparse.Namespace,
+    *,
+    client_factory: Any = None,
+    transport_factory: Any = None,
+) -> int:
+    try:
+        raw_operations = _load_edit_operations(args)
+        loaded_handoff = (
+            workflows.load_handoff_map(args.handoff_map)
+            if args.handoff_map
+            else None
+        )
+        effective_project_name = args.project_name
+        if (
+            not effective_project_name
+            and isinstance(loaded_handoff, dict)
+        ):
+            draft_name = loaded_handoff.get("draft_name")
+            if isinstance(draft_name, str) and draft_name.strip():
+                effective_project_name = draft_name.strip()
+        director_prompt, attachments, operations = (
+            workflows.compile_in_place_edit_prompt(
+                raw_operations, handoff_map=loaded_handoff
+            )
+        )
+        estimated = CREDITS_EDIT_SINGLE_ROUND
+    except Exception as exc:
+        message, guide = _friendly_error(exc)
+        return _fail(args, message, guide=guide, command="edit")
+
+    handoff_map_loaded = loaded_handoff is not None
+    if not args.dry_run and not args.project_id and not effective_project_name:
+        return _fail(
+            args,
+            "请至少提供 --project-id 或 --project-name 之一。",
+            command="edit",
+        )
+
+    if args.dry_run:
+        preview_payload: dict[str, Any] = {
+            "ok": True,
+            "command": "edit",
+            "dry_run": True,
+            "connected": False,
+            "credits_spent": 0,
+            "project_id": args.project_id,
+            "project_name": effective_project_name,
+            "handoff_map_loaded": handoff_map_loaded,
+            "operation_count": len(operations),
+            "operations": operations,
+            "attachments": attachments,
+            "director_prompt": director_prompt,
+            "estimated_credits": estimated,
+            "visual_verify_reminder": workflows.VISUAL_VERIFY_REMINDER,
+            "notes": [
+                "纯预览模式：未连接剪映 MCP、未消耗积分。",
+                "真正提交时必须显式传入 --confirm，并仍会经过客户端人工确认门禁。",
+                "零历史单轮合并下发：全部原地续剪操作合并为 1 条导演提示词，仅提交 1 次。",
+            ],
+        }
+        if args.json:
+            _print_json(preview_payload)
+            return 0
+        print("【纯预览 dry-run：不连接剪映、不消耗积分】")
+        target = (
+            args.project_id
+            or effective_project_name
+            or "（未指定，真实提交前需补 --project-id 或 --project-name）"
+        )
+        print(f"目标草稿：{target}")
+        print(f"操作条数：{len(operations)}，附件数：{len(attachments)}")
+        print(f"积分预估：{estimated}")
+        print("导演提示词（零历史单轮合并下发）：")
+        print(director_prompt)
+        print(workflows.VISUAL_VERIFY_REMINDER)
+        return 0
+
+    if not args.confirm:
+        return _fail(
+            args,
+            "已安全拒绝：edit 会提交剪映 AI 剪辑任务并消耗积分，"
+            "必须显式传入 --confirm 才允许执行；"
+            "如需先查看将下发的导演提示词与附件校验结果，请加 --dry-run"
+            "（纯预览、不连接剪映、0 积分）。",
+            command="edit",
+            extra={"dry_run": False, "confirmed": False},
+        )
+
+    confirmation_handler = _approve_confirmation_handler()
+    client = None
+    project_id = None
+    task_result = None
+    try:
+        client = _create_client(
+            client_factory=client_factory,
+            transport_factory=transport_factory,
+            confirmation_handler=confirmation_handler,
+        )
+        project_id = _resolve_project_id(
+            client, args.project_id, effective_project_name
+        )
+        result = workflows.run_in_place_edit(
+            client,
+            project_id,
+            raw_operations,
+            handoff_map=loaded_handoff,
+            detach_conversation=True,
+            project_name=effective_project_name,
+            estimated_credits=estimated,
+            poll=True,
+        )
+        if _contains_bridge_error(result):
+            return _fail(
+                args,
+                "暂时无法连接剪映（Bridge 不可达），任务未成功提交。",
+                guide=BRIDGE_ERROR_GUIDE,
+                command="edit",
+                extra={"project_id": project_id, "dry_run": False},
+            )
+        task_result = result.get("task_result")
+        failure = _extract_response_failure(task_result)
+        if failure:
+            return _fail(
+                args,
+                f"剪映任务执行失败：{failure}",
+                command="edit",
+                extra={
+                    "project_id": project_id,
+                    "dry_run": False,
+                    "task_result": task_result,
+                },
+            )
+    except Exception as exc:
+        message, guide = _friendly_error(exc)
+        return _fail(
+            args,
+            message,
+            guide=guide,
+            command="edit",
+            extra={"project_id": project_id, "dry_run": False},
+        )
+    finally:
+        if client is not None:
+            _close_client(client)
+
+    receipt: dict[str, Any] = {
+        "ok": True,
+        "command": "edit",
+        "dry_run": False,
+        "confirmed": True,
+        "project_id": project_id,
+        "project_name": effective_project_name,
+        "handoff_map_loaded": handoff_map_loaded,
+        "operation_count": len(operations),
+        "operations": operations,
+        "attachments": attachments,
+        "director_prompt": director_prompt,
+        "task_result": task_result,
+        "estimated_credits": estimated,
+        "visual_verify_reminder": workflows.VISUAL_VERIFY_REMINDER,
+        "notes": [
+            "零历史单轮合并下发：全部原地续剪操作已合并为同一条导演提示词，"
+            "仅提交 1 次 open_and_submit_task。",
+            "实际扣分以剪映客户端显示为准。",
+        ],
+    }
+    if args.json:
+        _print_json(receipt)
+        return 0
+
+    print("原地续剪任务已提交并完成（零历史单轮合并下发）。")
+    print(f"目标草稿：{effective_project_name or ''}（草稿编号：{project_id}）")
+    print(f"操作条数：{len(operations)}，附件数：{len(attachments)}")
+    print(f"积分预估：{estimated}")
+    if isinstance(task_result, dict):
+        task_id = task_result.get("taskId") or task_result.get("task_id")
+        if task_id:
+            print(f"任务编号：{task_id}")
+        status = task_result.get("status")
+        if status:
+            print(f"任务状态：{status}")
+    print(workflows.VISUAL_VERIFY_REMINDER)
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# 子命令：append-broll（密文老稿追加 B-roll）
+# ---------------------------------------------------------------------------
+
+
+def _load_broll_spec_items(args: argparse.Namespace) -> list[Any]:
+    data = _load_spec_json(args.spec_json)
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = None
+        for key in ("broll_items", "clips", "items"):
+            value = data.get(key)
+            if isinstance(value, list):
+                items = value
+                break
+        if items is None:
+            raise CliError(
+                "--spec-json 需为 B-roll 列表，或包含 broll_items/clips/items 列表的对象"
+            )
+    else:
+        raise CliError(
+            "--spec-json 需为 B-roll 列表，或包含 broll_items/clips/items 列表的对象"
+        )
+    if not items:
+        raise CliError("--spec-json 至少需要包含 1 条 B-roll")
+    return items
+
+
+def _cmd_append_broll(
+    args: argparse.Namespace,
+    *,
+    client_factory: Any = None,
+    transport_factory: Any = None,
+) -> int:
+    try:
+        raw_items = _load_broll_spec_items(args)
+        specs = workflows.normalize_broll_items(raw_items)
+        decision = workflows.choose_broll_route(
+            specs, prefer_zero_credits=bool(args.prefer_zero_credits)
+        )
+    except Exception as exc:
+        message, guide = _friendly_error(exc)
+        return _fail(args, message, guide=guide, command="append-broll")
+
+    if decision.route == workflows.ROUTE_3_NAME:
+        reason_msg = (
+            f"已前置拦截路线 1：{decision.reason} "
+            "超过单批 10 条上限或追求 0 积分请改走路线 3："
+            "0 积分导出参考片 + 本地 ASR 听出最新时间码 + "
+            "引擎 1 纯 B-roll 对齐新稿 + 10 秒手工贴回老草稿。"
+        )
+        return _fail(
+            args,
+            reason_msg,
+            guide=workflows.ROUTE_3_PASTE_GUIDE,
+            command="append-broll",
+            extra={
+                "route": "route_3",
+                "broll_count": len(specs),
+                "recommended_route": "route_3",
+                "prefer_zero_credits": bool(args.prefer_zero_credits),
+                "decision_reason": decision.reason,
+                "paste_guide": workflows.ROUTE_3_PASTE_GUIDE,
+            },
+        )
+
+    try:
+        loaded_handoff = (
+            workflows.load_handoff_map(args.handoff_map)
+            if args.handoff_map
+            else None
+        )
+        effective_project_name = args.project_name
+        if not effective_project_name and isinstance(loaded_handoff, dict):
+            draft_name = loaded_handoff.get("draft_name")
+            if isinstance(draft_name, str) and draft_name.strip():
+                effective_project_name = draft_name.strip()
+        director_prompt, attachments, compiled_specs = (
+            workflows.compile_broll_route_1_prompt(
+                specs, handoff_map=loaded_handoff
+            )
+        )
+        estimated = CREDITS_BROLL_ROUTE_1
+    except Exception as exc:
+        message, guide = _friendly_error(exc)
+        return _fail(args, message, guide=guide, command="append-broll")
+
+    handoff_map_loaded = loaded_handoff is not None
+    if not args.dry_run and not args.project_id and not effective_project_name:
+        return _fail(
+            args,
+            "请至少提供 --project-id 或 --project-name 之一。",
+            command="append-broll",
+        )
+
+    if args.dry_run:
+        preview_payload: dict[str, Any] = {
+            "ok": True,
+            "command": "append-broll",
+            "route": "route_1",
+            "dry_run": True,
+            "connected": False,
+            "credits_spent": 0,
+            "project_id": args.project_id,
+            "project_name": effective_project_name,
+            "broll_count": len(compiled_specs),
+            "handoff_map_loaded": handoff_map_loaded,
+            "attachments": attachments,
+            "director_prompt": director_prompt,
+            "estimated_credits": estimated,
+            "visual_verify_reminder": workflows.VISUAL_VERIFY_REMINDER,
+            "notes": [
+                "纯预览模式：未连接剪映 MCP、未消耗积分。",
+                "真正提交时必须显式传入 --confirm，并仍会经过客户端人工确认门禁。",
+                "路线 1 单批最多 10 条 B-roll；超过 10 条或追求 0 积分请改走路线 3。",
+            ],
+        }
+        if args.json:
+            _print_json(preview_payload)
+            return 0
+        print("【纯预览 dry-run：不连接剪映、不消耗积分】")
+        target = (
+            args.project_id
+            or effective_project_name
+            or "（未指定，真实提交前需补 --project-id 或 --project-name）"
+        )
+        print(f"目标草稿：{target}")
+        print(f"路线：路线 1（单批 ≤10 条，共 {len(compiled_specs)} 条 B-roll）")
+        print(f"积分预估：{estimated}")
+        print("导演提示词（零历史单轮合并下发）：")
+        print(director_prompt)
+        print(workflows.VISUAL_VERIFY_REMINDER)
+        return 0
+
+    if not args.confirm:
+        return _fail(
+            args,
+            "已安全拒绝：append-broll 路线 1 会提交剪映 AI 剪辑任务并消耗积分，"
+            "必须显式传入 --confirm 才允许执行；"
+            "如需先查看将下发的导演提示词与附件校验结果，请加 --dry-run"
+            "（纯预览、不连接剪映、0 积分）。",
+            command="append-broll",
+            extra={"dry_run": False, "confirmed": False},
+        )
+
+    confirmation_handler = _approve_confirmation_handler()
+    client = None
+    project_id = None
+    task_result = None
+    try:
+        client = _create_client(
+            client_factory=client_factory,
+            transport_factory=transport_factory,
+            confirmation_handler=confirmation_handler,
+        )
+        project_id = _resolve_project_id(
+            client, args.project_id, effective_project_name
+        )
+        result = workflows.execute_broll_route_1(
+            client,
+            project_id,
+            specs,
+            handoff_map=loaded_handoff,
+            detach_conversation=True,
+            project_name=effective_project_name,
+            estimated_credits=estimated,
+            poll=True,
+        )
+        if _contains_bridge_error(result):
+            return _fail(
+                args,
+                "暂时无法连接剪映（Bridge 不可达），任务未成功提交。",
+                guide=BRIDGE_ERROR_GUIDE,
+                command="append-broll",
+                extra={"project_id": project_id, "dry_run": False},
+            )
+        task_result = result.get("task_result")
+        failure = _extract_response_failure(task_result)
+        if failure:
+            return _fail(
+                args,
+                f"剪映任务执行失败：{failure}",
+                command="append-broll",
+                extra={
+                    "project_id": project_id,
+                    "dry_run": False,
+                    "task_result": task_result,
+                },
+            )
+    except Exception as exc:
+        message, guide = _friendly_error(exc)
+        return _fail(
+            args,
+            message,
+            guide=guide,
+            command="append-broll",
+            extra={"project_id": project_id, "dry_run": False},
+        )
+    finally:
+        if client is not None:
+            _close_client(client)
+
+    receipt: dict[str, Any] = {
+        "ok": True,
+        "command": "append-broll",
+        "route": "route_1",
+        "dry_run": False,
+        "confirmed": True,
+        "project_id": project_id,
+        "project_name": effective_project_name,
+        "broll_count": len(compiled_specs),
+        "handoff_map_loaded": handoff_map_loaded,
+        "attachments": attachments,
+        "director_prompt": director_prompt,
+        "task_result": task_result,
+        "estimated_credits": estimated,
+        "visual_verify_reminder": workflows.VISUAL_VERIFY_REMINDER,
+        "notes": [
+            "零历史单轮合并下发：全部 B-roll 已合并为同一条导演提示词，"
+            "仅提交 1 次 open_and_submit_task。",
+            "实际扣分以剪映客户端显示为准。",
+        ],
+    }
+    if args.json:
+        _print_json(receipt)
+        return 0
+
+    print("B-roll 追加任务已提交并完成（路线 1，零历史单轮合并下发）。")
+    print(f"目标草稿：{effective_project_name or ''}（草稿编号：{project_id}）")
+    print(f"B-roll 条数：{len(compiled_specs)}")
+    print(f"积分预估：{estimated}")
+    if isinstance(task_result, dict):
+        task_id = task_result.get("taskId") or task_result.get("task_id")
+        if task_id:
+            print(f"任务编号：{task_id}")
+        status = task_result.get("status")
+        if status:
+            print(f"任务状态：{status}")
+    print(workflows.VISUAL_VERIFY_REMINDER)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # 参数解析器与入口
 # ---------------------------------------------------------------------------
 
 _TOP_EPILOG = (
     "积分预估口径（V0.3-P0 实测）：零历史单轮防抖约 18 积分；"
     "零历史单轮批量调光（1–12 参数）约 24 积分；同项目续聊约 38+ 积分。\n"
-    "防抖说明：剪映 12.1+ MCP 对自研明文草稿开防抖会触发 "
-    "video_stable matrix path escapes the draft root，v0.3.0 暂禁通过引擎 2 "
-    "下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
-    "引擎 2 仅保留单素材「调节」调光与 0 积分静默导出。\n"
+    "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+    "video_stable matrix path escapes the draft root），"
+    "已禁止通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」；"
+    "引擎 2 仅保留单素材「调节」调光、中途原地续剪、B-roll 路线 1 与 0 积分静默导出。\n"
     f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}。\n"
     "连接排查：若提示「暂时无法连接剪映」或 bridge 不可达，请确认剪映专业版已打开并完全初始化，"
     "并运行 python scripts/env_check.py --json 检查 bridge。"
@@ -1277,8 +1851,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="scripts/mcp_adapter/cli.py",
         description=(
             "剪映 MCP 引擎 2 极简一行 CLI：纯本地 0 积分预估、"
-            "零历史单轮批量合并单素材调光精修、0 积分静默导出"
-            "（v0.3.0 暂禁通过引擎 2 下发防抖，请在剪映客户端手动开启）。"
+            "零历史单轮批量合并单素材调光精修、密文草稿中途原地续剪、"
+            "密文老稿追加 B-roll 与 0 积分静默导出"
+            "（防抖因剪映 12.1+ Agent 内部平台限制 err_code: -100147，"
+            "请在剪映客户端手动开启）。"
         ),
         epilog=_TOP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1286,7 +1862,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(
         dest="command",
         required=True,
-        metavar="{estimate,polish,export}",
+        metavar="{estimate,polish,edit,append-broll,export}",
     )
 
     estimate_parser = subparsers.add_parser(
@@ -1297,7 +1873,9 @@ def build_parser() -> argparse.ArgumentParser:
             "V0.3-P0 实测口径：零历史单轮防抖约 18 积分；"
             "零历史单轮批量调光（1–12 参数）约 24 积分；"
             "同项目续聊约 38+ 积分。\n"
-            "v0.3.0 已暂禁通过引擎 2 下发防抖，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
+            "防抖说明：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root），已禁止通过引擎 2 下发防抖，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
             f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}。"
         ),
         epilog=_TOP_EPILOG,
@@ -1306,7 +1884,10 @@ def build_parser() -> argparse.ArgumentParser:
     estimate_parser.add_argument(
         "--stabilize",
         action="store_true",
-        help="预估历史零历史单轮防抖积分口径（v0.3.0 已暂禁通过引擎 2 下发）",
+        help=(
+            "预估历史零历史单轮防抖积分口径（防抖因剪映 12.1+ Agent 平台限制 "
+            "err_code: -100147 已禁止通过引擎 2 下发）"
+        ),
     )
     estimate_parser.add_argument(
         "--adjust",
@@ -1326,15 +1907,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     polish_parser = subparsers.add_parser(
         "polish",
-        help="零历史单轮批量合并下发单素材调光（需 --confirm 或 --dry-run；防抖已暂禁）",
+        help="零历史单轮批量合并下发单素材调光（需 --confirm 或 --dry-run；防抖受平台限制拦截）",
         description=(
             "零历史单轮批量合并下发单素材右侧「调节」调光（光感/亮度/高光/阴影等）："
             "全部片段合并为 1 条 director_prompt，仅调用 1 次 open_and_submit_task，"
             "避免拆轮续聊触发会话税。\n"
-            "防抖限制：因剪映 12.1+ MCP 对自研明文草稿开防抖会触发 "
-            "video_stable matrix path escapes the draft root，v0.3.0 暂禁通过引擎 2 "
-            "下发防抖；任何防抖请求（--stabilize-level 或 spec-json 中的 stabilize_level）"
-            "都会被前置拦截并提示在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
+            "防抖限制：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root），"
+            "已禁止通过引擎 2 下发防抖；任何防抖请求（--stabilize-level 或 spec-json 中的 "
+            "stabilize_level）都会被前置拦截并提示在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
             "积分预估口径：零历史单轮批量调光（1–12 参数）约 24 积分；"
             "同项目续聊约 38+ 积分（历史防抖口径约 18 积分仅供参考）。\n"
             f"曝光映射说明：{EXPOSURE_MAPPING_NOTE}。\n"
@@ -1347,7 +1928,9 @@ def build_parser() -> argparse.ArgumentParser:
             '{"clip_desc": "片段2", "adjust": {"光感": -5}}]\n'
             "也可传 JSON 文件路径或 {\"clips\": [...]} 对象；"
             "单条模式：--clip-desc 片段A --adjust 曝光=10。\n"
-            "防抖已暂禁通过引擎 2 下发，请在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
+            "防抖因剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root）已禁止通过引擎 2 下发，"
+            "请在剪映客户端右侧面板手动开启「防抖 → 推荐」。\n"
             + _TOP_EPILOG
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1376,8 +1959,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--stabilize-level",
         default=None,
         help=(
-            "已暂禁：剪映 12.1+ 明文草稿开防抖会触发 "
-            "video_stable matrix path escapes the draft root，任何防抖请求都会被前置拦截，"
+            "已禁止：剪映 12.1+ Agent 内部平台限制（err_code: -100147，"
+            "video_stable matrix path escapes the draft root），任何防抖请求都会被前置拦截，"
             "请在剪映客户端右侧面板手动开启「防抖 → 推荐」"
         ),
     )
@@ -1399,6 +1982,204 @@ def build_parser() -> argparse.ArgumentParser:
         help="显式授权开关：确认提交会消耗积分并仍经过客户端人工确认门禁",
     )
     polish_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以 UTF-8 JSON 输出结果",
+    )
+
+    edit_parser = subparsers.add_parser(
+        "edit",
+        help="密文草稿受控中途原地续剪（局部换镜/删除/修剪入出点/顶部避脸花字标题）",
+        description=(
+            "对已存在的密文草稿执行受控中途原地续剪（零历史单轮合并下发）：\n"
+            "支持 4 种受控操作：replace_clip（局部换镜）、delete_clip（局部删除）、"
+            "trim_clip（局部删改/修剪入出点）、add_title（顶部 10%–20% 避脸花字标题）；\n"
+            "可配合 --handoff-map 明文交接地图精准定位片段；任何防抖请求都会被前置拦截；\n"
+            "--dry-run 纯预览不连接 MCP、0 积分；未传 --confirm 且非 --dry-run 时会"
+            "安全拒绝退出码非 0，绝不自动同意确认门禁。"
+        ),
+        epilog=(
+            "--spec-json 示例：\n"
+            '  {"operations": [{"op": "replace_clip", "segment_id": "seg-1", '
+            '"replacement_path": "D:/media/new.mp4"}, '
+            '{"op": "add_title", "text": "开场标题", "target_start_sec": 0, '
+            '"duration_sec": 3, "top_margin_pct": 15}]}\n'
+            "快捷参数示例：--replace-target 片段A --replace-with D:/media/new.mp4 "
+            "--track-index 0 --segment-index 1\n"
+            + _TOP_EPILOG
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    edit_parser.add_argument(
+        "--project-id",
+        default=None,
+        help="目标草稿编号（与 --project-name 至少提供一个；未传时可用 --handoff-map 的 draft_name 兜底）",
+    )
+    edit_parser.add_argument(
+        "--project-name",
+        default=None,
+        help="目标草稿名称（未传时可回退使用 --handoff-map 中的 draft_name）",
+    )
+    edit_parser.add_argument(
+        "--handoff-map",
+        default=None,
+        help="引擎 1 落盘的明文 handoff_map.json 路径（UTF-8 只读，绝不解密密文草稿）",
+    )
+    edit_parser.add_argument(
+        "--spec-json",
+        default=None,
+        help="批量操作清单（JSON 字符串或文件路径，支持 list 或 {\"operations\": [...]}；与快捷参数互斥）",
+    )
+    edit_parser.add_argument(
+        "--replace-target",
+        default=None,
+        help="换镜快捷参数：被替换目标片段描述或素材名（需配合 --replace-with）",
+    )
+    edit_parser.add_argument(
+        "--replace-with",
+        default=None,
+        help="换镜快捷参数：替换用的本地绝对路径新素材（需配合 --replace-target）",
+    )
+    edit_parser.add_argument(
+        "--source-start",
+        type=float,
+        default=None,
+        help="换镜快捷参数：新素材入点秒数（默认 0.0）",
+    )
+    edit_parser.add_argument(
+        "--source-duration",
+        type=float,
+        default=None,
+        help="换镜快捷参数：新素材使用时长秒数（>0；省略时沿用原片段时长）",
+    )
+    edit_parser.add_argument(
+        "--track-index",
+        type=int,
+        default=None,
+        help="handoff_map 定位符：轨道号",
+    )
+    edit_parser.add_argument(
+        "--segment-index",
+        type=int,
+        default=None,
+        help="handoff_map 定位符：轨道内片段序号",
+    )
+    edit_parser.add_argument(
+        "--segment-id",
+        default=None,
+        help="handoff_map 定位符：片段唯一编号 segment_id",
+    )
+    edit_parser.add_argument(
+        "--delete-target",
+        default=None,
+        help="删除快捷参数：被删除目标片段描述或素材名",
+    )
+    edit_parser.add_argument(
+        "--ripple",
+        action="store_true",
+        help="删除快捷参数：删除后波纹前移（默认 false 保持原位留空以防音画错位）",
+    )
+    edit_parser.add_argument(
+        "--add-title",
+        default=None,
+        help="顶部避脸花字标题快捷参数：标题文字（需配合 --title-start 与 --title-duration）",
+    )
+    edit_parser.add_argument(
+        "--title-start",
+        type=float,
+        default=None,
+        help="标题快捷参数：时间轴起点秒数（>=0）",
+    )
+    edit_parser.add_argument(
+        "--title-duration",
+        type=float,
+        default=None,
+        help="标题快捷参数：持续时长秒数（>0）",
+    )
+    edit_parser.add_argument(
+        "--title-top-pct",
+        type=float,
+        default=workflows.DEFAULT_TITLE_TOP_PCT,
+        help="标题快捷参数：顶部安全区百分比（默认 15.0，必须严格在 10–20 闭区间内）",
+    )
+    edit_parser.add_argument(
+        "--title-style",
+        default=None,
+        help="标题快捷参数：可选风格提示（如 白色加粗、无描边）",
+    )
+    edit_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="纯预览：只本地编译导演提示词与校验附件，不连接剪映 MCP、不消耗积分",
+    )
+    edit_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="显式授权开关：确认提交会消耗积分并仍经过客户端人工确认门禁",
+    )
+    edit_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="以 UTF-8 JSON 输出结果",
+    )
+
+    append_broll_parser = subparsers.add_parser(
+        "append-broll",
+        help="密文老稿追加 B-roll（路线 1 ≤10 条；>10 条或追求 0 积分引导路线 3）",
+        description=(
+            "对密文老稿追加 B-roll：\n"
+            "路线 1：≤10 条时通过官方 MCP 单轮零历史合并下发，追加到原主轨上方独立静音轨；\n"
+            "路线 3：超过单批 10 条上限或传入 --prefer-zero-credits 时，"
+            "在连接 MCP 之前前置拦截并引导改走 0 积分路线 3"
+            "（0 积分导出参考片 + 本地 ASR + 引擎 1 纯 B-roll 对齐新稿 + 10 秒手工贴回）；\n"
+            "--dry-run 纯预览不连接 MCP、0 积分；未传 --confirm 且非 --dry-run 时会"
+            "安全拒绝退出码非 0。"
+        ),
+        epilog=(
+            "--spec-json 示例：\n"
+            '  [{"path": "D:/media/broll1.mp4", "source_duration_sec": 2.0, '
+            '"target_start_sec": 5.0}]\n'
+            "也支持 {\"broll_items\": [...]} / {\"clips\": [...]} / {\"items\": [...]} 对象。\n"
+            + _TOP_EPILOG
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    append_broll_parser.add_argument(
+        "--project-id",
+        default=None,
+        help="目标草稿编号（与 --project-name 至少提供一个；未传时可用 --handoff-map 的 draft_name 兜底）",
+    )
+    append_broll_parser.add_argument(
+        "--project-name",
+        default=None,
+        help="目标草稿名称（未传时可回退使用 --handoff-map 中的 draft_name）",
+    )
+    append_broll_parser.add_argument(
+        "--handoff-map",
+        default=None,
+        help="引擎 1 落盘的明文 handoff_map.json 路径（用于草稿上下文只读定位）",
+    )
+    append_broll_parser.add_argument(
+        "--spec-json",
+        required=True,
+        help="B-roll 列表（JSON 字符串或 JSON 文件路径；支持 list 或含 broll_items/clips/items 的对象）",
+    )
+    append_broll_parser.add_argument(
+        "--prefer-zero-credits",
+        action="store_true",
+        help="极限省分开关：直接拦截路线 1 并引导走 0 积分路线 3",
+    )
+    append_broll_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="纯预览：只本地编译导演提示词与校验附件，不连接剪映 MCP、不消耗积分",
+    )
+    append_broll_parser.add_argument(
+        "--confirm",
+        action="store_true",
+        help="显式授权开关：确认提交会消耗积分并仍经过客户端人工确认门禁",
+    )
+    append_broll_parser.add_argument(
         "--json",
         action="store_true",
         help="以 UTF-8 JSON 输出结果",
@@ -1471,6 +2252,18 @@ def main(
         return _cmd_estimate(args)
     if args.command == "polish":
         return _cmd_polish(
+            args,
+            client_factory=client_factory,
+            transport_factory=transport_factory,
+        )
+    if args.command == "edit":
+        return _cmd_edit(
+            args,
+            client_factory=client_factory,
+            transport_factory=transport_factory,
+        )
+    if args.command == "append-broll":
+        return _cmd_append_broll(
             args,
             client_factory=client_factory,
             transport_factory=transport_factory,

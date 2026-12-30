@@ -41,17 +41,17 @@ def _rewrite_zip(
 class TestBundleMetadata(unittest.TestCase):
     def test_project_constants(self) -> None:
         self.assertEqual(bb.PROJECT_NAME, "jianying-hybrid-mcp-skill")
-        self.assertEqual(bb.PROJECT_VERSION, "0.3.0")
-        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.3.0-bundle.zip")
+        self.assertEqual(bb.PROJECT_VERSION, "0.3.1")
+        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.3.1-bundle.zip")
         self.assertEqual(bb.default_bundle_filename(), bb.DEFAULT_BUNDLE_FILENAME)
-        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.3.0-bundle.zip")
+        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.3.1-bundle.zip")
 
     def test_arg_parser_default_out(self) -> None:
         parser = bb.build_arg_parser()
         args = parser.parse_args([])
         self.assertEqual(args.out, bb.DEFAULT_BUNDLE_FILENAME)
         self.assertIn("jianying-hybrid-mcp-skill", parser.description or "")
-        self.assertIn("0.3.0", parser.description or "")
+        self.assertIn("0.3.1", parser.description or "")
 
 
 class TestShouldIncludeEntry(unittest.TestCase):
@@ -70,6 +70,7 @@ class TestShouldIncludeEntry(unittest.TestCase):
             "scripts/mcp_adapter/cli.py",
             "scripts/mcp_adapter/client.py",
             "scripts/plain_draft/engine.py",
+            "scripts/plain_draft/snap.py",
             "tests/smoke_test.py",
             "package.json",
             "package-lock.json",
@@ -88,6 +89,7 @@ class TestShouldIncludeEntry(unittest.TestCase):
             "docs/mcp_tools_inventory.md",
             "tests/test_skill_docs.py",
             "tests/test_build_bundle.py",
+            "tests/test_plain_draft_snap.py",
             "legacy/p0_7_plain_draft_smoke.py",
             "legacy/note.md",
             "scripts/p0_7_plain_draft_smoke.py",
@@ -163,6 +165,7 @@ class TestBuildAndVerifyBundle(unittest.TestCase):
             self.assertIn("skills/presets/default.md", names)
             self.assertIn("scripts/brain/motion.py", names)
             self.assertIn("scripts/mcp_adapter/cli.py", names)
+            self.assertIn("scripts/plain_draft/snap.py", names)
             self.assertNotIn("README_TEST.md", names)
             self.assertNotIn("skills/SKILL.md", names)
             self.assertIn("tests/smoke_test.py", names)

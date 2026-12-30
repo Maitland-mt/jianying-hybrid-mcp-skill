@@ -694,5 +694,321 @@ class MediaCliTests(unittest.TestCase):
                 self.assertTrue(all(item["ok"] for item in page["items"]))
 
 
+class DevicePrefixTests(unittest.TestCase):
+    """`extract_device_prefix` 设备/机位前缀识别测试。"""
+
+    def test_known_prefixes_and_unknown(self):
+        cases = {
+            "DJI_20261120_0768.MP4": "DJI_",
+            "DSC_3354.MP4": "DSC_",
+            "IMG_0818.MOV": "IMG_",
+            "VID_001.mp4": "VID_",
+            "C0012.MP4": "C",
+            "GX010234.MP4": "GX",
+            "中文命名.mp4": "UNKNOWN",
+            "123456.mp4": "UNKNOWN",
+        }
+        for name, expected in cases.items():
+            with self.subTest(name=name):
+                self.assertEqual(media.extract_device_prefix(name), expected)
+
+
+def _full_probe_info(path: Path, *, duration: float = 12.5) -> dict:
+    info = _probe_info(duration=duration, width=1920, height=1080, rotation=0, swapped=False)
+    info.update(
+        {
+            "path": str(path),
+            "creation_time": "2026-11-20T08:00:00Z",
+            "size_bytes": 1234567,
+            "fps": 29.97,
+        }
+    )
+    return info
+
+
+class ClipManifestTests(unittest.TestCase):
+    """clip_manifest.json 100% 全量骨架与幂等合并测试。"""
+
+    def _make_sources(self, root: Path) -> Path:
+        src_dir = root / "中文素材目录"
+        src_dir.mkdir()
+        (src_dir / "DJI_20261120_0768.MP4").write_bytes(b"fake-a")
+        (src_dir / "DSC_3354.MP4").write_bytes(b"fake-b")
+        (src_dir / "中文命名.mp4").write_bytes(b"fake-c")
+        return src_dir
+
+    def _fake_probe(self, path, **kwargs):
+        source = Path(path)
+        if source.name == "中文命名.mp4":
+            raise media.MediaError("模拟探测失败")
+        return _full_probe_info(source)
+
+    def test_probe_dir_output_index_auto_writes_full_manifest(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_idx_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            before_src = sorted(p.name for p in src_dir.iterdir())
+            index_path = root / "索引目录" / "media_index.json"
+
+            with mock.patch.object(media, "probe", side_effect=self._fake_probe):
+                result = media.probe_dir(
+                    src_dir,
+                    output_index=index_path,
+                    ffprobe="ffprobe",
+                )
+
+            self.assertEqual(list(result.keys())[-1], "next_step_hint")
+            manifest_path = Path(result["manifest_path"])
+            self.assertEqual(manifest_path, (index_path.parent / "clip_manifest.json").resolve())
+            self.assertTrue(manifest_path.is_file())
+            raw = manifest_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            self.assertNotIn(b"\r\n", raw)
+            data = json.loads(raw.decode("utf-8"))
+            self.assertEqual(data["schema_version"], media.CLIP_MANIFEST_SCHEMA_VERSION)
+            self.assertEqual(data["dir"], str(src_dir.resolve()))
+            self.assertEqual(data["count"], 3)
+            self.assertEqual(len(data["clips"]), 3)
+            # 原素材目录不产生任何新文件
+            self.assertEqual(sorted(p.name for p in src_dir.iterdir()), before_src)
+
+            by_name = {clip["name"]: clip for clip in data["clips"]}
+            self.assertEqual(set(by_name), {"DJI_20261120_0768.MP4", "DSC_3354.MP4", "中文命名.mp4"})
+            self.assertEqual([clip["index"] for clip in data["clips"]], [1, 2, 3])
+            dji = by_name["DJI_20261120_0768.MP4"]
+            self.assertEqual(dji["device_prefix"], "DJI_")
+            self.assertEqual(dji["path"], Path(dji["path"]).as_posix())
+            self.assertNotIn("\\", dji["path"])
+            self.assertTrue(dji["norm_path"])
+            self.assertEqual(dji["creation_time"], "2026-11-20T08:00:00Z")
+            self.assertEqual(dji["duration"], 12.5)
+            self.assertEqual(dji["width"], 1920)
+            self.assertEqual(dji["height"], 1080)
+            self.assertEqual(dji["coded_width"], 1920)
+            self.assertEqual(dji["coded_height"], 1080)
+            self.assertEqual(dji["rotation"], 0)
+            self.assertEqual(dji["fps"], 29.97)
+            self.assertTrue(dji["has_audio"])
+            self.assertEqual(dji["size_bytes"], 1234567)
+            self.assertTrue(dji["probe_ok"])
+            self.assertIsNone(dji["probe_error"])
+            self.assertEqual(dji["content_summary"], "")
+            self.assertEqual(dji["shot_type"], "")
+            self.assertIsNone(dji["has_hero_subject"])
+            self.assertEqual(dji["decision"], "pending")
+            self.assertEqual(dji["decision_reason"], "")
+            self.assertIsNone(dji["motion"])
+            failed = by_name["中文命名.mp4"]
+            self.assertEqual(failed["device_prefix"], "UNKNOWN")
+            self.assertFalse(failed["probe_ok"])
+            self.assertIn("模拟探测失败", failed["probe_error"])
+
+    def test_probe_dir_out_default_manifest_via_cli(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_out_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            out_path = root / "结果目录" / "probe_dir.json"
+
+            with mock.patch.object(
+                media, "probe", side_effect=self._fake_probe
+            ), mock.patch.object(
+                media._common, "find_ffprobe", return_value="ffprobe"
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code = media._main(
+                    ["probe-dir", str(src_dir), "--out", str(out_path)]
+                )
+
+            self.assertEqual(code, 0)
+            manifest_path = out_path.parent / "clip_manifest.json"
+            self.assertTrue(manifest_path.is_file())
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["count"], 3)
+            probe_data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertEqual(probe_data["manifest_path"], str(manifest_path.resolve()))
+            self.assertEqual(list(probe_data.keys())[-1], "next_step_hint")
+
+    def test_probe_dir_no_manifest_disables_write(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_none_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            out_path = root / "结果目录" / "probe_dir.json"
+            index_path = root / "索引目录" / "media_index.json"
+
+            with mock.patch.object(
+                media, "probe", side_effect=self._fake_probe
+            ), mock.patch.object(
+                media._common, "find_ffprobe", return_value="ffprobe"
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code = media._main(
+                    [
+                        "probe-dir",
+                        str(src_dir),
+                        "--output-index",
+                        str(index_path),
+                        "--out",
+                        str(out_path),
+                        "--no-manifest",
+                    ]
+                )
+
+            self.assertEqual(code, 0)
+            self.assertEqual(list(root.rglob("clip_manifest.json")), [])
+            probe_data = json.loads(out_path.read_text(encoding="utf-8"))
+            self.assertIsNone(probe_data["manifest_path"])
+
+    def test_overview_writes_full_manifest_with_probe_failure(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_ov_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            out_dir = root / "总览输出"
+            png = _png_bytes(1920, 1080)
+
+            with mock.patch.object(
+                media, "probe", side_effect=self._fake_probe
+            ), mock.patch.object(
+                media, "extract_frame_png", return_value=png
+            ):
+                result = media.build_overview(
+                    src_dir,
+                    out_dir,
+                    per_page=16,
+                    columns=1,
+                    frame_count=1,
+                    tile_width=160,
+                    image_format="png",
+                    ffprobe="ffprobe",
+                    ffmpeg="ffmpeg",
+                )
+
+            manifest_path = out_dir / "clip_manifest.json"
+            self.assertEqual(Path(result["manifest_path"]), manifest_path.resolve())
+            self.assertTrue(manifest_path.is_file())
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["count"], 3)
+            by_name = {clip["name"]: clip for clip in data["clips"]}
+            self.assertFalse(by_name["中文命名.mp4"]["probe_ok"])
+            self.assertIn("模拟探测失败", by_name["中文命名.mp4"]["probe_error"])
+            self.assertTrue(by_name["DSC_3354.MP4"]["probe_ok"])
+            self.assertEqual(by_name["DSC_3354.MP4"]["device_prefix"], "DSC_")
+
+    def test_overview_empty_dir_no_manifest_and_no_files(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_ov_empty_") as tmp:
+            root = Path(tmp)
+            src_dir = root / "空素材"
+            src_dir.mkdir()
+            out_dir = root / "总览输出"
+            result = media.build_overview(
+                src_dir,
+                out_dir,
+                ffprobe="ffprobe",
+                ffmpeg="ffmpeg",
+            )
+            self.assertEqual(result["count"], 0)
+            self.assertIsNone(result["manifest_path"])
+            self.assertFalse(out_dir.exists())
+            self.assertEqual(list(root.rglob("clip_manifest.json")), [])
+
+    def test_overview_no_manifest_disables_write(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_ov_none_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            out_dir = root / "总览输出"
+            png = _png_bytes(1920, 1080)
+            with mock.patch.object(
+                media, "probe", side_effect=self._fake_probe
+            ), mock.patch.object(
+                media, "extract_frame_png", return_value=png
+            ), mock.patch.object(
+                media._common, "find_ffprobe", return_value="ffprobe"
+            ), mock.patch.object(
+                media._common, "find_ffmpeg", return_value="ffmpeg"
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code = media._main(
+                    [
+                        "overview",
+                        str(src_dir),
+                        str(out_dir),
+                        "--per-page",
+                        "16",
+                        "--columns",
+                        "1",
+                        "--frames",
+                        "1",
+                        "--format",
+                        "png",
+                        "--no-manifest",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(list(root.rglob("clip_manifest.json")), [])
+
+    def test_write_clip_manifest_idempotent_preserves_filled_fields(self):
+        with tempfile.TemporaryDirectory(prefix="brain_manifest_merge_") as tmp:
+            root = Path(tmp)
+            src_dir = self._make_sources(root)
+            target = root / "输出" / "clip_manifest.json"
+            with mock.patch.object(media, "probe", side_effect=self._fake_probe):
+                first = media.probe_dir(
+                    src_dir,
+                    manifest_path=target,
+                    ffprobe="ffprobe",
+                )
+            self.assertEqual(Path(first["manifest_path"]), target.resolve())
+            data = json.loads(target.read_text(encoding="utf-8"))
+            target_clip = next(
+                clip for clip in data["clips"] if clip["name"] == "DJI_20261120_0768.MP4"
+            )
+            target_clip["content_summary"] = "无人机航拍城市日落"
+            target_clip["shot_type"] = "航拍全景"
+            target_clip["has_hero_subject"] = True
+            target_clip["decision"] = "keep"
+            target_clip["decision_reason"] = "主体清晰"
+            target_clip["motion"] = {"type": "push_in", "strength": 0.4}
+            target.write_text(
+                json.dumps(data, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+                newline="\n",
+            )
+
+            with mock.patch.object(media, "probe", side_effect=self._fake_probe):
+                media.probe_dir(
+                    src_dir,
+                    manifest_path=target,
+                    ffprobe="ffprobe",
+                )
+            merged = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(merged["count"], 3)
+            merged_clip = next(
+                clip for clip in merged["clips"] if clip["name"] == "DJI_20261120_0768.MP4"
+            )
+            self.assertEqual(merged_clip["content_summary"], "无人机航拍城市日落")
+            self.assertEqual(merged_clip["shot_type"], "航拍全景")
+            self.assertIs(merged_clip["has_hero_subject"], True)
+            self.assertEqual(merged_clip["decision"], "keep")
+            self.assertEqual(merged_clip["decision_reason"], "主体清晰")
+            self.assertEqual(merged_clip["motion"], {"type": "push_in", "strength": 0.4})
+
+            # 直接重复调用 write_clip_manifest 也保持幂等
+            with mock.patch.object(media, "probe", side_effect=self._fake_probe):
+                files = [
+                    _full_probe_info(src_dir / name)
+                    for name in ("DJI_20261120_0768.MP4", "DSC_3354.MP4")
+                ]
+            media.write_clip_manifest(
+                target,
+                src_dir,
+                files,
+                errors=[{"path": str(src_dir / "中文命名.mp4"), "error": "模拟探测失败"}],
+            )
+            merged_again = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(merged_again["count"], 3)
+            again_clip = next(
+                clip for clip in merged_again["clips"] if clip["name"] == "DJI_20261120_0768.MP4"
+            )
+            self.assertEqual(again_clip["content_summary"], "无人机航拍城市日落")
+            self.assertEqual(again_clip["decision"], "keep")
+            self.assertEqual(again_clip["motion"], {"type": "push_in", "strength": 0.4})
+
+
 if __name__ == "__main__":
     unittest.main()

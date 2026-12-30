@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import sys
@@ -31,6 +32,11 @@ __all__ = [
     "ALLOWED_ADJUST_SLIDERS",
     "MIN_ADJUST_VALUE",
     "MAX_ADJUST_VALUE",
+    "HANDOFF_MAP_SCHEMA_VERSION",
+    "TITLE_TOP_MIN_PCT",
+    "TITLE_TOP_MAX_PCT",
+    "DEFAULT_TITLE_TOP_PCT",
+    "ALLOWED_IN_PLACE_EDIT_OPS",
     "VISUAL_VERIFY_REMINDER",
     "ROUTE_3_PASTE_GUIDE",
     "STABILIZE_DISABLED_MESSAGE",
@@ -41,6 +47,11 @@ __all__ = [
     "run_zero_credit_export",
     "normalize_broll_items",
     "choose_broll_route",
+    "load_handoff_map",
+    "resolve_handoff_segment",
+    "compile_in_place_edit_prompt",
+    "run_in_place_edit",
+    "compile_broll_route_1_prompt",
     "execute_broll_route_1",
     "build_route_3_broll_plan",
     "execute_broll_route_3",
@@ -54,6 +65,16 @@ __all__ = [
 ROUTE_1_NAME = "route_1"
 ROUTE_3_NAME = "route_3"
 ROUTE_1_MAX_BROLL = 10
+
+HANDOFF_MAP_SCHEMA_VERSION = "1.0"
+TITLE_TOP_MIN_PCT = 10.0
+TITLE_TOP_MAX_PCT = 20.0
+DEFAULT_TITLE_TOP_PCT = 15.0
+ALLOWED_IN_PLACE_EDIT_OPS = frozenset(
+    {"replace_clip", "delete_clip", "trim_clip", "add_title"}
+)
+_IN_PLACE_EDIT_LOCATOR_KEYS = ("segment_id", "track_index", "segment_index", "clip_name")
+_STABILIZE_OP_NAMES = frozenset({"stabilize", "video_stabilize", "防抖"})
 
 ALLOWED_ADJUST_SLIDERS = frozenset(
     {
@@ -92,10 +113,13 @@ ROUTE_3_PASTE_GUIDE = (
 )
 
 STABILIZE_DISABLED_MESSAGE = (
-    "已拦截防抖请求：剪映 12.1+ MCP 对自研明文草稿开启防抖会稳定触发 "
-    "video_stable matrix path escapes the draft root，v0.3.0 暂禁通过引擎 2 "
-    "下发防抖（引擎 2 仅保留单素材「调节」调光与 0 积分静默导出）。"
-    "请在剪映客户端右侧面板手动开启「防抖 → 推荐」，无需也无法通过本 CLI 下发。"
+    "已拦截防抖请求：经 v0.3.1 结论 B 定案，这是剪映 12.1+ Agent 内部 "
+    "draft algo video-stabilize 的平台限制（err_code: -100147，"
+    "video_stable matrix path escapes the draft root），并非我方明文路径字段问题，"
+    "因此引擎 2 继续禁止通过 MCP 下发防抖（引擎 2 仅保留单素材「调节」调光、"
+    "受控中途原地续剪、B-roll 路线 1 与 0 积分静默导出）。"
+    "请在剪映客户端右侧面板手动开启「防抖 → 推荐」，"
+    "无需也无法通过本 CLI 下发。"
 )
 
 
@@ -238,7 +262,7 @@ def run_clip_stabilization(
     project_name: str | None = None,
     poll: bool = True,
 ) -> dict[str, Any]:
-    """v0.3.0 暂禁通过引擎 2 下发防抖：前置拦截并引导用户在剪映客户端手动开启。"""
+    """v0.3.1 结论 B（-100147 平台限制）维持拦截：前置拦截并引导用户在剪映客户端手动开启。"""
     # 保留原函数签名以兼容既有调用方；任何防抖请求都在接触 MCP 之前直接拦截。
     del client, project_id, clip_desc, level, extra_notes
     del detach_conversation, project_name, poll
@@ -414,6 +438,702 @@ def run_zero_credit_export(
 
 
 # ---------------------------------------------------------------------------
+# 明文交接地图加载与中途原地续剪（零历史单轮导演单）
+# ---------------------------------------------------------------------------
+
+
+def _require_int(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise policy.PolicyViolationError(
+            f"{label} 必须为整数，当前类型：{type(value).__name__}"
+        )
+    return int(value)
+
+
+def _optional_note(container: dict[str, Any], label: str) -> str | None:
+    raw = container.get("note")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise policy.PolicyViolationError(f"{label}.note 必须为字符串或 None")
+    text = raw.strip()
+    return text or None
+
+
+def _optional_str(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise policy.PolicyViolationError(f"{label} 必须为字符串或 None")
+    text = value.strip()
+    return text or None
+
+
+def _validate_handoff_map_dict(data: Any, *, source_label: str) -> dict[str, Any]:
+    if not isinstance(data, dict):
+        raise policy.PolicyViolationError(
+            f"{source_label} 顶层必须为 JSON 对象（dict），当前类型：{type(data).__name__}"
+        )
+    tracks = data.get("video_tracks")
+    if not isinstance(tracks, list):
+        raise policy.PolicyViolationError(
+            f"{source_label} 缺少合法的 video_tracks 列表，无法定位草稿片段"
+        )
+    return dict(data)
+
+
+def load_handoff_map(handoff_map: dict[str, Any] | str | Path) -> dict[str, Any]:
+    """加载引擎 1 落盘的明文 handoff_map.json（UTF-8，绝不解密密文草稿）。"""
+    if isinstance(handoff_map, dict):
+        return _validate_handoff_map_dict(handoff_map, source_label="handoff_map")
+    if isinstance(handoff_map, (str, Path)):
+        raw = str(handoff_map).strip()
+        if not raw:
+            raise policy.PolicyViolationError("handoff_map 路径不能为空")
+        path = Path(raw)
+        if not path.is_file():
+            raise policy.PolicyViolationError(
+                f"未找到 handoff_map 文件：{raw}；请确认引擎 1 已导出明文 handoff_map.json"
+            )
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            raise policy.PolicyViolationError(
+                f"读取 handoff_map 文件失败：{exc}"
+            ) from exc
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise policy.PolicyViolationError(
+                f"handoff_map 文件不是合法 JSON：{exc}"
+            ) from exc
+        return _validate_handoff_map_dict(data, source_label=f"handoff_map({path.name})")
+    raise policy.PolicyViolationError(
+        "handoff_map 必须为 dict、文件路径字符串或 Path，当前类型："
+        f"{type(handoff_map).__name__}"
+    )
+
+
+def _iter_handoff_segments(handoff_map: dict[str, Any]):
+    tracks = handoff_map.get("video_tracks")
+    if not isinstance(tracks, list):
+        raise policy.PolicyViolationError(
+            "handoff_map 缺少合法的 video_tracks 列表，无法定位草稿片段"
+        )
+    for track_pos, track in enumerate(tracks):
+        if not isinstance(track, dict):
+            continue
+        raw_ti = track.get("track_index")
+        if isinstance(raw_ti, int) and not isinstance(raw_ti, bool):
+            track_index = raw_ti
+        else:
+            track_index = track_pos
+        raw_name = track.get("name")
+        track_name = (
+            raw_name.strip()
+            if isinstance(raw_name, str) and raw_name.strip()
+            else f"轨道{track_index}"
+        )
+        segments = track.get("segments")
+        if not isinstance(segments, list):
+            continue
+        for seg_pos, segment in enumerate(segments):
+            if not isinstance(segment, dict):
+                continue
+            raw_si = segment.get("segment_index")
+            if isinstance(raw_si, int) and not isinstance(raw_si, bool):
+                segment_index = raw_si
+            else:
+                segment_index = seg_pos
+            yield track_index, track_name, segment_index, segment
+
+
+def _segment_time_text(segment: dict[str, Any]) -> str:
+    def _num(key: str) -> float | None:
+        value = segment.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    target_start = _num("target_start_sec")
+    target_end = _num("target_end_sec")
+    if target_end is None and target_start is not None:
+        target_duration = _num("target_duration_sec")
+        if target_duration is not None:
+            target_end = target_start + target_duration
+    source_start = _num("source_start_sec")
+    source_end = _num("source_end_sec")
+    if source_end is None and source_start is not None:
+        source_duration = _num("source_duration_sec")
+        if source_duration is not None:
+            source_end = source_start + source_duration
+
+    def _span(start: float | None, end: float | None) -> str:
+        start_text = _fmt_seconds(start) if start is not None else "未知"
+        end_text = _fmt_seconds(end) if end is not None else "未知"
+        return f"{start_text}~{end_text}s"
+
+    return (
+        f"时间轴 {_span(target_start, target_end)}，"
+        f"源 {_span(source_start, source_end)}"
+    )
+
+
+def _build_resolved_segment(
+    track_index: int,
+    track_name: str,
+    segment_index: int,
+    segment: dict[str, Any],
+) -> dict[str, Any]:
+    raw_name = segment.get("name")
+    if isinstance(raw_name, str) and raw_name.strip():
+        name = raw_name.strip()
+    else:
+        raw_path = segment.get("path")
+        name = (
+            Path(raw_path).name
+            if isinstance(raw_path, str) and raw_path.strip()
+            else f"片段#{segment_index}"
+        )
+    target_desc = (
+        f"轨道 {track_index}「{track_name}」第 {segment_index} 段"
+        f"「{name}」（{_segment_time_text(segment)}）"
+    )
+    return {
+        "track_index": track_index,
+        "track_name": track_name,
+        "segment_index": segment_index,
+        "segment": segment,
+        "target_desc": target_desc,
+    }
+
+
+def resolve_handoff_segment(
+    handoff_map: dict[str, Any],
+    *,
+    track_index: int | None = None,
+    segment_index: int | None = None,
+    segment_id: str | None = None,
+    clip_name: str | None = None,
+) -> dict[str, Any]:
+    """按 segment_id / (track_index, segment_index) / clip_name 唯一定位交接地图片段。"""
+    hm = load_handoff_map(handoff_map) if not isinstance(handoff_map, dict) else handoff_map
+    entries = list(_iter_handoff_segments(hm))
+    if not entries:
+        raise policy.PolicyViolationError(
+            "handoff_map 中没有任何可用视频片段，无法定位目标片段"
+        )
+
+    if segment_id is not None:
+        sid = _require_nonempty_str(segment_id, "segment_id")
+        matches = [entry for entry in entries if entry[3].get("segment_id") == sid]
+        if not matches:
+            raise policy.PolicyViolationError(
+                f"未找到 segment_id={sid!r} 对应的片段，请检查 handoff_map"
+            )
+        if len(matches) > 1:
+            raise policy.PolicyViolationError(
+                f"segment_id={sid!r} 匹配到多个片段，请补充 track_index/segment_index 精确指定"
+            )
+        return _build_resolved_segment(*matches[0])
+
+    if track_index is not None or segment_index is not None:
+        ti = None if track_index is None else _require_int(track_index, "track_index")
+        si = (
+            None
+            if segment_index is None
+            else _require_int(segment_index, "segment_index")
+        )
+        matches = [
+            entry
+            for entry in entries
+            if (ti is None or entry[0] == ti) and (si is None or entry[2] == si)
+        ]
+        if not matches:
+            raise policy.PolicyViolationError(
+                f"未找到 track_index={track_index!r}、segment_index={segment_index!r} "
+                "对应的片段，请检查 handoff_map"
+            )
+        if len(matches) > 1:
+            raise policy.PolicyViolationError(
+                "仅凭 track_index 或 segment_index 匹配到多个片段，"
+                "请同时提供 track_index 与 segment_index，或改用 segment_id"
+            )
+        return _build_resolved_segment(*matches[0])
+
+    if clip_name is not None:
+        needle = _require_nonempty_str(clip_name, "clip_name")
+        matches = []
+        for entry in entries:
+            segment = entry[3]
+            candidates: set[str] = set()
+            raw_name = segment.get("name")
+            if isinstance(raw_name, str) and raw_name.strip():
+                candidates.add(raw_name.strip())
+            raw_path = segment.get("path")
+            if isinstance(raw_path, str) and raw_path.strip():
+                candidates.add(Path(raw_path).name)
+            if needle in candidates:
+                matches.append(entry)
+        if not matches:
+            raise policy.PolicyViolationError(
+                f"未找到素材名或源文件名匹配 {needle!r} 的片段，请检查 handoff_map"
+            )
+        if len(matches) > 1:
+            raise policy.PolicyViolationError(
+                f"素材名 {needle!r} 匹配到多条片段，无法唯一定位；"
+                "请补充 track_index/segment_index 或 segment_id 精确指定"
+            )
+        return _build_resolved_segment(*matches[0])
+
+    raise policy.PolicyViolationError(
+        "请至少提供 segment_id、(track_index + segment_index) 或 clip_name 之一来定位片段"
+    )
+
+
+def _format_handoff_context(handoff_map: dict[str, Any]) -> str:
+    raw_name = handoff_map.get("draft_name")
+    draft_name = (
+        raw_name.strip()
+        if isinstance(raw_name, str) and raw_name.strip()
+        else "未命名草稿"
+    )
+    canvas = handoff_map.get("canvas")
+    if isinstance(canvas, dict):
+        width = canvas.get("width", "?")
+        height = canvas.get("height", "?")
+        canvas_text = f"{width}x{height}"
+    elif isinstance(canvas, (list, tuple)) and len(canvas) == 2:
+        canvas_text = f"{canvas[0]}x{canvas[1]}"
+    else:
+        canvas_text = "未知"
+    raw_fps = handoff_map.get("fps")
+    if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)):
+        fps_text = "未知"
+    else:
+        fps_text = _fmt_adjust_value(float(raw_fps))
+    raw_total = handoff_map.get("total_duration_sec")
+    if isinstance(raw_total, bool) or not isinstance(raw_total, (int, float)):
+        total_text = "未知"
+    else:
+        total_text = f"{_fmt_seconds(float(raw_total))}s"
+    return (
+        f"草稿只读定位上下文：草稿名「{draft_name}」，画布 {canvas_text}，"
+        f"帧率 {fps_text}fps，总时长 {total_text}"
+        "（仅用于精确定位，严禁改动未点名的其他轨道与片段）。"
+    )
+
+
+def _resolve_edit_target(
+    op: dict[str, Any],
+    handoff_map: dict[str, Any] | None,
+    label: str,
+) -> tuple[str, dict[str, Any] | None]:
+    raw_desc = op.get("clip_desc")
+    clip_desc = (
+        raw_desc.strip()
+        if isinstance(raw_desc, str) and raw_desc.strip()
+        else None
+    )
+    if handoff_map is not None:
+        segment_id = op.get("segment_id")
+        track_index = op.get("track_index")
+        segment_index = op.get("segment_index")
+        clip_name = op.get("clip_name")
+        if (
+            segment_id is not None
+            or track_index is not None
+            or segment_index is not None
+        ):
+            resolved = resolve_handoff_segment(
+                handoff_map,
+                track_index=track_index,
+                segment_index=segment_index,
+                segment_id=segment_id,
+                clip_name=clip_name,
+            )
+            return resolved["target_desc"], resolved
+        probe = (
+            clip_name.strip()
+            if isinstance(clip_name, str) and clip_name.strip()
+            else clip_desc
+        )
+        if probe:
+            try:
+                resolved = resolve_handoff_segment(handoff_map, clip_name=probe)
+                return resolved["target_desc"], resolved
+            except policy.PolicyViolationError as exc:
+                if "未找到" in str(exc) and clip_desc is not None:
+                    return clip_desc, None
+                raise
+        raise policy.PolicyViolationError(
+            f"{label} 缺少片段定位信息：请提供 clip_desc，或 handoff_map 定位符 "
+            "segment_id / track_index+segment_index / clip_name"
+        )
+    if clip_desc is not None:
+        return clip_desc, None
+    raise policy.PolicyViolationError(
+        f"{label} 缺少非空的 clip_desc（未提供 handoff_map 时必须写明目标片段描述）"
+    )
+
+
+def _contains_stabilize_keyword(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    lowered = value.lower()
+    return "防抖" in lowered or "stabiliz" in lowered
+
+
+def _reject_stabilize_text(value: Any) -> None:
+    if _contains_stabilize_keyword(value):
+        raise policy.PolicyViolationError(STABILIZE_DISABLED_MESSAGE)
+
+
+def _check_stabilize_intent(op: dict[str, Any], label: str) -> str:
+    raw_op = op.get("op", op.get("type", op.get("action")))
+    if isinstance(raw_op, str) and raw_op.strip().lower() in _STABILIZE_OP_NAMES:
+        raise policy.PolicyViolationError(STABILIZE_DISABLED_MESSAGE)
+    for key in ("stabilize_level", "stabilize", "防抖档位", "防抖"):
+        if key not in op:
+            continue
+        value = op.get(key)
+        if value is None or value is False or value == "" or value == 0:
+            continue
+        raise policy.PolicyViolationError(STABILIZE_DISABLED_MESSAGE)
+    for free_text_key in ("note", "style_hint", "clip_desc", "text"):
+        _reject_stabilize_text(op.get(free_text_key))
+    if raw_op is None or (isinstance(raw_op, str) and not raw_op.strip()):
+        raise policy.PolicyViolationError(f"{label} 缺少 op（或别名 type/action）字段")
+    if not isinstance(raw_op, str):
+        raise policy.PolicyViolationError(f"{label}.op 必须为字符串")
+    return raw_op.strip().lower()
+
+
+def _append_note(line: str, note: str | None) -> str:
+    return f"{line}；备注：{note}" if note else line
+
+
+def compile_in_place_edit_prompt(
+    operations: list[dict[str, Any]],
+    *,
+    handoff_map: dict[str, Any] | str | Path | None = None,
+    extra_notes: list[str] | None = None,
+) -> tuple[str, list[dict[str, str]], list[dict[str, Any]]]:
+    """将中途原地续剪操作编译成零历史单轮中文导演单与附件列表。"""
+    if not isinstance(operations, (list, tuple)) or not operations:
+        raise policy.PolicyViolationError("operations 必须为非空操作列表")
+    if extra_notes is not None:
+        for item in extra_notes:
+            _reject_stabilize_text(item)
+
+    hm: dict[str, Any] | None = None
+    if handoff_map is not None:
+        hm = load_handoff_map(handoff_map)
+
+    lines: list[str] = []
+    if hm is not None:
+        lines.append(_format_handoff_context(hm))
+    lines.append(
+        f"请在同一个剪映 AI 剪辑任务中一次性完成以下全部 {len(operations)} 项操作"
+        "（零历史单轮合并下发，严禁拆成多轮续聊或分批提交）："
+    )
+
+    attachments_raw: list[dict[str, str]] = []
+    seen_paths: set[str] = set()
+    normalized_operations: list[dict[str, Any]] = []
+
+    for index, op in enumerate(operations, start=1):
+        label = f"operations[{index - 1}]"
+        if not isinstance(op, dict):
+            raise policy.PolicyViolationError(f"{label} 必须为 JSON 对象（dict）")
+        op_name = _check_stabilize_intent(op, label)
+        if op_name not in ALLOWED_IN_PLACE_EDIT_OPS:
+            raise policy.PolicyViolationError(
+                f"{label}.op={op_name!r} 不受支持；仅允许："
+                f"{sorted(ALLOWED_IN_PLACE_EDIT_OPS)}"
+            )
+        note = _optional_note(op, label)
+
+        if op_name == "replace_clip":
+            target_desc, resolved = _resolve_edit_target(op, hm, label)
+            replacement_path = _require_absolute_path_str(
+                op.get("replacement_path"), f"{label}.replacement_path"
+            )
+            raw_source_start = op.get("source_start_sec", 0.0)
+            if raw_source_start is None:
+                raw_source_start = 0.0
+            source_start = _require_nonnegative_number(
+                raw_source_start, f"{label}.source_start_sec"
+            )
+            raw_duration = op.get("source_duration_sec")
+            if raw_duration is None and resolved is not None:
+                segment = resolved["segment"]
+                for key in ("source_duration_sec", "target_duration_sec"):
+                    candidate = segment.get(key)
+                    if (
+                        isinstance(candidate, (int, float))
+                        and not isinstance(candidate, bool)
+                        and math.isfinite(float(candidate))
+                        and float(candidate) > 0
+                    ):
+                        raw_duration = candidate
+                        break
+            if raw_duration is None:
+                raise policy.PolicyViolationError(
+                    f"{label}.source_duration_sec 缺失且无法从 handoff_map 沿用原片段时长，"
+                    "请显式提供 source_duration_sec"
+                )
+            source_duration = _require_positive_number(
+                raw_duration, f"{label}.source_duration_sec"
+            )
+            raw_mute = op.get("mute", True)
+            if raw_mute is None:
+                raw_mute = True
+            mute = _require_bool(raw_mute, f"{label}.mute")
+            replacement_name = Path(replacement_path).name or replacement_path
+            if replacement_path not in seen_paths:
+                seen_paths.add(replacement_path)
+                attachments_raw.append(
+                    {"path": replacement_path, "name": replacement_name}
+                )
+            mute_text = (
+                "静音（mute=true）" if mute else "保留原声（mute=false）"
+            )
+            line = (
+                f"{index}. 局部换镜（replace_clip）：原地替换目标片段 {target_desc}。"
+                f"用附件「{replacement_name}」{replacement_path} 原地替换该时间段片段，"
+                f"source_start_sec={_fmt_seconds(source_start)}s，"
+                f"source_duration_sec={_fmt_seconds(source_duration)}s，{mute_text}；"
+                "严禁改动其他轨道和前后片段位置，保持前后片段原位不动。"
+            )
+            lines.append(_append_note(line, note))
+            normalized_operations.append(
+                {
+                    "op": "replace_clip",
+                    "target_desc": target_desc,
+                    "segment_id": (
+                        resolved["segment"].get("segment_id")
+                        if resolved is not None
+                        else op.get("segment_id")
+                    ),
+                    "replacement_path": replacement_path,
+                    "source_start_sec": source_start,
+                    "source_duration_sec": source_duration,
+                    "mute": mute,
+                    "note": note,
+                }
+            )
+        elif op_name == "delete_clip":
+            target_desc, resolved = _resolve_edit_target(op, hm, label)
+            raw_ripple = op.get("ripple", False)
+            if raw_ripple is None:
+                raw_ripple = False
+            ripple = _require_bool(raw_ripple, f"{label}.ripple")
+            if ripple:
+                ripple_text = (
+                    "删除后按波纹前移（ripple=true），后续片段整体前移补齐空位。"
+                )
+            else:
+                ripple_text = (
+                    "删除后保持原位留空（ripple=false），不做波纹前移，以防音画错位。"
+                )
+            line = (
+                f"{index}. 局部删除（delete_clip）：删除目标片段 {target_desc}；"
+                f"{ripple_text}"
+            )
+            lines.append(_append_note(line, note))
+            normalized_operations.append(
+                {
+                    "op": "delete_clip",
+                    "target_desc": target_desc,
+                    "segment_id": (
+                        resolved["segment"].get("segment_id")
+                        if resolved is not None
+                        else op.get("segment_id")
+                    ),
+                    "ripple": ripple,
+                    "note": note,
+                }
+            )
+        elif op_name == "trim_clip":
+            target_desc, resolved = _resolve_edit_target(op, hm, label)
+            trim_fields: dict[str, float] = {}
+            raw_new_start = op.get("new_source_start_sec")
+            if raw_new_start is not None:
+                trim_fields["new_source_start_sec"] = _require_nonnegative_number(
+                    raw_new_start, f"{label}.new_source_start_sec"
+                )
+            raw_new_duration = op.get("new_source_duration_sec")
+            if raw_new_duration is not None:
+                trim_fields["new_source_duration_sec"] = _require_positive_number(
+                    raw_new_duration, f"{label}.new_source_duration_sec"
+                )
+            raw_trim_start = op.get("trim_start_sec")
+            if raw_trim_start is not None:
+                trim_fields["trim_start_sec"] = _require_nonnegative_number(
+                    raw_trim_start, f"{label}.trim_start_sec"
+                )
+            raw_trim_end = op.get("trim_end_sec")
+            if raw_trim_end is not None:
+                trim_fields["trim_end_sec"] = _require_nonnegative_number(
+                    raw_trim_end, f"{label}.trim_end_sec"
+                )
+            if not trim_fields:
+                raise policy.PolicyViolationError(
+                    f"{label}（trim_clip）至少需要提供 new_source_start_sec、"
+                    "new_source_duration_sec、trim_start_sec、trim_end_sec 之一"
+                )
+            parts = [
+                f"{key}={_fmt_seconds(value)}s" for key, value in trim_fields.items()
+            ]
+            line = (
+                f"{index}. 局部删改/修剪入出点（trim_clip）：目标片段 {target_desc}；"
+                f"调整入出点：{'，'.join(parts)}；"
+                "严禁改动未点名的其他片段，保持其他片段位置与入出点不变。"
+            )
+            lines.append(_append_note(line, note))
+            normalized_operations.append(
+                {
+                    "op": "trim_clip",
+                    "target_desc": target_desc,
+                    "segment_id": (
+                        resolved["segment"].get("segment_id")
+                        if resolved is not None
+                        else op.get("segment_id")
+                    ),
+                    **trim_fields,
+                    "note": note,
+                }
+            )
+        else:  # add_title
+            text = _require_nonempty_str(op.get("text"), f"{label}.text")
+            target_start = _require_nonnegative_number(
+                op.get("target_start_sec"), f"{label}.target_start_sec"
+            )
+            raw_duration = op.get("duration_sec")
+            raw_end = op.get("target_end_sec")
+            if raw_duration is None and raw_end is None:
+                raise policy.PolicyViolationError(
+                    f"{label}（add_title）必须提供 duration_sec（>0）或 "
+                    "target_end_sec（> target_start_sec）"
+                )
+            if raw_duration is not None:
+                duration = _require_positive_number(
+                    raw_duration, f"{label}.duration_sec"
+                )
+                target_end = target_start + duration
+            else:
+                target_end = _require_finite_number(
+                    raw_end, f"{label}.target_end_sec"
+                )
+                if target_end <= target_start:
+                    raise policy.PolicyViolationError(
+                        f"{label}.target_end_sec 必须大于 target_start_sec，"
+                        f"当前 start={target_start}, end={target_end}"
+                    )
+                duration = target_end - target_start
+            raw_top = op.get("top_margin_pct", DEFAULT_TITLE_TOP_PCT)
+            if raw_top is None:
+                raw_top = DEFAULT_TITLE_TOP_PCT
+            top_margin_pct = _require_finite_number(
+                raw_top, f"{label}.top_margin_pct"
+            )
+            if (
+                top_margin_pct < TITLE_TOP_MIN_PCT
+                or top_margin_pct > TITLE_TOP_MAX_PCT
+            ):
+                raise policy.PolicyViolationError(
+                    f"{label}.top_margin_pct 必须严格在 "
+                    f"[{TITLE_TOP_MIN_PCT:g}%, {TITLE_TOP_MAX_PCT:g}%] 闭区间内，"
+                    f"当前：{top_margin_pct}%（越界已拦截）"
+                )
+            raw_avoid = op.get("avoid_face", True)
+            if raw_avoid is None:
+                raw_avoid = True
+            avoid_face = _require_bool(raw_avoid, f"{label}.avoid_face")
+            style_hint = _optional_str(op.get("style_hint"), f"{label}.style_hint")
+            pct_text = _fmt_adjust_value(top_margin_pct)
+            avoid_text = (
+                "必须避开人物面部" if avoid_face else "无需避开人物面部"
+            )
+            line = (
+                f"{index}. 顶部避脸花字标题（add_title）：在时间轴 "
+                f"{_fmt_seconds(target_start)}s~{_fmt_seconds(target_end)}s"
+                f"（时长 {_fmt_seconds(duration)}s）添加标题文字「{text}」；"
+                f"必须置于画面顶部 {pct_text}% 安全区"
+                f"（top_margin_pct={pct_text}%，严格处于 10%–20% 区间内），"
+                f"{avoid_text}与底部字幕区；严禁改动任何已有音视频与字幕轨。"
+            )
+            if style_hint:
+                line += f"风格要求：{style_hint}。"
+            lines.append(_append_note(line, note))
+            normalized_operations.append(
+                {
+                    "op": "add_title",
+                    "text": text,
+                    "target_start_sec": target_start,
+                    "duration_sec": duration,
+                    "target_end_sec": target_end,
+                    "top_margin_pct": top_margin_pct,
+                    "avoid_face": avoid_face,
+                    "style_hint": style_hint,
+                    "note": note,
+                }
+            )
+
+    if len(attachments_raw) > policy.MAX_ATTACHMENTS_PER_BATCH:
+        raise policy.PolicyViolationError(
+            f"原地续剪单批最多只能携带 {policy.MAX_ATTACHMENTS_PER_BATCH} 个新素材附件，"
+            f"当前去重后共 {len(attachments_raw)} 个；请分批提交，或回引擎 1 重新建稿。"
+        )
+    attachments = policy.validate_attachments(attachments_raw)
+    director_prompt = policy.build_director_prompt(
+        "\n".join(lines), extra_constraints=extra_notes
+    )
+    return director_prompt, attachments, normalized_operations
+
+
+def run_in_place_edit(
+    client: JianyingMcpClient,
+    project_id: str,
+    operations: list[dict[str, Any]],
+    *,
+    handoff_map: dict[str, Any] | str | Path | None = None,
+    extra_notes: list[str] | None = None,
+    detach_conversation: bool = True,
+    project_name: str | None = None,
+    estimated_credits: str | None = None,
+    poll: bool = True,
+) -> dict[str, Any]:
+    """对已存在的密文草稿执行受控中途原地续剪（零历史单轮提交）。"""
+    pid = _require_nonempty_str(project_id, "project_id")
+    director_prompt, attachments, normalized_operations = (
+        compile_in_place_edit_prompt(
+            operations, handoff_map=handoff_map, extra_notes=extra_notes
+        )
+    )
+    task_result = client.open_and_submit_task(
+        pid,
+        director_prompt,
+        attachments=attachments or None,
+        detach_conversation=detach_conversation,
+        project_name=project_name,
+        estimated_credits=estimated_credits,
+        poll=poll,
+        enforce_director_clauses=True,
+    )
+    return {
+        "director_prompt": director_prompt,
+        "attachments": attachments,
+        "operations": normalized_operations,
+        "handoff_map_loaded": handoff_map is not None,
+        "task_result": task_result,
+        "visual_verify_reminder": VISUAL_VERIFY_REMINDER,
+    }
+
+
+# ---------------------------------------------------------------------------
 # B-roll 规格归一化与路由决策
 # ---------------------------------------------------------------------------
 
@@ -568,19 +1288,19 @@ def choose_broll_route(
 # ---------------------------------------------------------------------------
 
 
-def execute_broll_route_1(
-    client: JianyingMcpClient,
-    project_id: str,
+def compile_broll_route_1_prompt(
     broll_items: Any,
     *,
-    detach_conversation: bool = True,
+    handoff_map: dict[str, Any] | str | Path | None = None,
     extra_notes: list[str] | None = None,
-    project_name: str | None = None,
-    poll: bool = True,
-) -> dict[str, Any]:
-    """路线 1：≤10 条 B-roll 通过官方 MCP 直接叠到主轨上方独立静音轨。"""
-    pid = _require_nonempty_str(project_id, "project_id")
+) -> tuple[str, list[dict[str, str]], list[BrollClipSpec]]:
+    """编译路线 1（≤10 条）单轮导演提示词，供 dry-run 与真实提交完全复用。"""
     specs = normalize_broll_items(broll_items)
+    if extra_notes is not None:
+        for item in extra_notes:
+            _reject_stabilize_text(item)
+    for spec in specs:
+        _reject_stabilize_text(spec.note)
     if len(specs) > ROUTE_1_MAX_BROLL:
         raise policy.PolicyViolationError(
             f"路线 1 单批最多只能叠加 {ROUTE_1_MAX_BROLL} 条 B-roll，"
@@ -588,11 +1308,17 @@ def execute_broll_route_1(
             "纯 B-roll 对齐新稿）完成追加。"
         )
 
-    lines: list[str] = [
-        f"请在草稿中把以下 {len(specs)} 条 B-roll 素材按精确时间码追加到原 A-roll 上方：",
-        "全部 B-roll 强制静音，叠加在主轨上方独立视频轨，严禁改动原 A-roll 主轨片段"
-        "（不得删除、裁剪、移动或错位原主轨片段）。",
-    ]
+    lines: list[str] = []
+    if handoff_map is not None:
+        hm = load_handoff_map(handoff_map)
+        lines.append(_format_handoff_context(hm))
+    lines.extend(
+        [
+            f"请在草稿中把以下 {len(specs)} 条 B-roll 素材按精确时间码追加到原 A-roll 上方：",
+            "全部 B-roll 强制静音，叠加在主轨上方独立视频轨，严禁改动原 A-roll 主轨片段"
+            "（不得删除、裁剪、移动或错位原主轨片段）。",
+        ]
+    )
     cursor = 0.0
     for index, spec in enumerate(specs, start=1):
         if spec.target_start_sec is None:
@@ -624,15 +1350,36 @@ def execute_broll_route_1(
             for spec in specs
         ]
     )
-    task_result = client.open_and_submit_task(
-        pid,
-        director_prompt,
-        attachments=attachments,
-        detach_conversation=detach_conversation,
-        project_name=project_name,
-        poll=poll,
-        enforce_director_clauses=True,
+    return director_prompt, attachments, specs
+
+
+def execute_broll_route_1(
+    client: JianyingMcpClient,
+    project_id: str,
+    broll_items: Any,
+    *,
+    detach_conversation: bool = True,
+    extra_notes: list[str] | None = None,
+    project_name: str | None = None,
+    poll: bool = True,
+    handoff_map: dict[str, Any] | str | Path | None = None,
+    estimated_credits: str | None = None,
+) -> dict[str, Any]:
+    """路线 1：≤10 条 B-roll 通过官方 MCP 直接叠到主轨上方独立静音轨。"""
+    pid = _require_nonempty_str(project_id, "project_id")
+    director_prompt, attachments, specs = compile_broll_route_1_prompt(
+        broll_items, handoff_map=handoff_map, extra_notes=extra_notes
     )
+    submit_kwargs: dict[str, Any] = {
+        "attachments": attachments,
+        "detach_conversation": detach_conversation,
+        "project_name": project_name,
+        "poll": poll,
+        "enforce_director_clauses": True,
+    }
+    if estimated_credits is not None:
+        submit_kwargs["estimated_credits"] = estimated_credits
+    task_result = client.open_and_submit_task(pid, director_prompt, **submit_kwargs)
     return {
         "route": ROUTE_1_NAME,
         "broll_count": len(specs),

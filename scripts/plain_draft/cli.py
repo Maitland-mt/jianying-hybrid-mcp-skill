@@ -2,12 +2,13 @@
 # -*- coding: utf-8 -*-
 """纯自研明文草稿引擎命令行入口（100% Python 标准库）。
 
-提供四个子命令：
+提供五个子命令：
 - validate：只读校验 edit_plan.json；
 - build：生成唯一明文草稿目录并写入 5 个标准文件（与 register 彻底解耦，绝不自动登记）；
 - inspect：只读判定草稿明文 / 加密 / 损坏 / 缺失状态（绝不解密）；
 - register：显式把已生成的明文草稿登记到剪映首页索引（须先彻底退出剪映主程序与托盘
-  并经用户明确同意后单独执行，与 build 彻底解耦）。
+  并经用户明确同意后单独执行，与 build 彻底解耦）；
+- snap：对初稿做采访防吃字、画面避抽动与右侧备选池动态灌装（另存新文件，绝不覆盖原初稿）。
 
 设计红线：不提供任何 --force 或覆盖类参数；任何写操作只新建、不覆盖。
 """
@@ -21,7 +22,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 try:
-    from .guards import PlainDraftError, ensure_utf8_stdio, inspect_draft_state
+    from .guards import (
+        PlainDraftError,
+        ensure_utf8_stdio,
+        inspect_draft_state,
+        write_json,
+    )
     from .plan import (
         PlanValidationError,
         extract_motion_records,
@@ -32,6 +38,7 @@ try:
     )
     from .engine import build_and_write_draft
     from .register import register_draft_to_index
+    from .snap import snap_and_write_plan
 except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
     _SCRIPTS_DIR = Path(__file__).resolve().parent.parent
     if str(_SCRIPTS_DIR) not in sys.path:
@@ -40,6 +47,7 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
         PlainDraftError,
         ensure_utf8_stdio,
         inspect_draft_state,
+        write_json,
     )
     from plain_draft.plan import (  # type: ignore
         PlanValidationError,
@@ -51,6 +59,7 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
     )
     from plain_draft.engine import build_and_write_draft  # type: ignore
     from plain_draft.register import register_draft_to_index  # type: ignore
+    from plain_draft.snap import snap_and_write_plan  # type: ignore
 
 
 _STATE_LABELS = {
@@ -110,6 +119,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--loudness-report",
         default=None,
         help="关联的 loudness.py JSON 报告路径（可选，仅非阻塞提示）",
+    )
+    validate_parser.add_argument(
+        "--asr-report",
+        action="append",
+        default=None,
+        help="关联的 asr.py JSON 报告路径，支持重复传入，仅非阻塞吃字提示",
     )
     validate_parser.add_argument(
         "--json", action="store_true", help="以 UTF-8 JSON 输出校验结果"
@@ -178,6 +193,68 @@ def build_parser() -> argparse.ArgumentParser:
     )
     register_parser.add_argument(
         "--json", action="store_true", help="以 UTF-8 JSON 输出登记结果"
+    )
+
+    snap_parser = subparsers.add_parser(
+        "snap",
+        help=(
+            "对初稿做采访刀口防吃字、画面避抽动与右侧备选池动态灌装"
+            "（必须另存新文件，绝不覆盖原初稿）"
+        ),
+        description=(
+            "读取原 edit_plan.json，执行 ASR 防吃字修边、Motion 避抽动/纯相位修边、"
+            "右侧备选池动态灌装，并写入 --out 指定的新文件（绝不覆盖原初稿）。"
+        ),
+    )
+    snap_parser.add_argument("plan_json", help="原 edit_plan.json 文件路径")
+    snap_parser.add_argument(
+        "--out",
+        required=True,
+        help="输出新计划路径（必须与输入不同，绝不覆盖原初稿）",
+    )
+    snap_parser.add_argument(
+        "--asr-report",
+        action="append",
+        default=None,
+        help="ASR JSON 报告路径（可多次传入以提供多份报告）",
+    )
+    snap_parser.add_argument(
+        "--motion-report", default=None, help="motion.py scan / scan-dir JSON 报告路径"
+    )
+    snap_parser.add_argument(
+        "--manifest", default=None, help="素材清单 JSON 路径（用于备选池灌装）"
+    )
+    snap_parser.add_argument(
+        "--media-dir", default=None, help="素材目录（遍历视频扩展名补充备选候选）"
+    )
+    snap_parser.add_argument(
+        "--fill-backup",
+        action="store_true",
+        help="启用右侧备选池动态灌装（不传则跳过）",
+    )
+    snap_parser.add_argument(
+        "--backup-sec-per-clip",
+        type=float,
+        default=5.0,
+        help="每 5 秒正片时长配额 1 条备选（默认 5.0）",
+    )
+    snap_parser.add_argument(
+        "--backup-target-count",
+        type=int,
+        default=None,
+        help="显式指定备选目标条数（默认按正片时长动态计算）",
+    )
+    snap_parser.add_argument(
+        "--max-asr-shift",
+        type=float,
+        default=0.8,
+        help="ASR 单端最大修边秒数（默认 0.8）",
+    )
+    snap_parser.add_argument(
+        "--base-dir", default=None, help="相对路径（报告/素材）的基准目录"
+    )
+    snap_parser.add_argument(
+        "--json", action="store_true", help="以 UTF-8 JSON 输出白盒回执"
     )
 
     return parser
@@ -471,6 +548,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             base_dir=args.base_dir,
             motion_report=getattr(args, "motion_report", None),
             loudness_report=getattr(args, "loudness_report", None),
+            asr_report=getattr(args, "asr_report", None),
         )
     except PlanValidationError as exc:
         errors = list(exc.errors)
@@ -571,6 +649,16 @@ def _cmd_build(args: argparse.Namespace) -> int:
     pending_refinements, stabilize_items, exposure_items = (
         _normalize_pending_refinements(merged_pending)
     )
+    handoff_map_path = getattr(result, "handoff_map_path", None)
+    if handoff_map_path is not None:
+        try:
+            handoff_file = Path(handoff_map_path)
+            handoff_doc = json.loads(handoff_file.read_text(encoding="utf-8-sig"))
+            if isinstance(handoff_doc, dict):
+                handoff_doc["pending_refinements"] = pending_refinements
+                write_json(handoff_file, handoff_doc)
+        except (OSError, UnicodeError, ValueError, TypeError):
+            pass
     loudness_spread = _extract_loudness_spread(loudness_doc)
     checklist_items = list(DELIVERY_CHECKLIST)
     if loudness_spread is not None:
@@ -603,6 +691,9 @@ def _cmd_build(args: argparse.Namespace) -> int:
             "draft_name": result.draft_name,
             "draft_id": result.draft_id,
             "output_dir": str(result.output_dir),
+            "handoff_map_path": (
+                str(handoff_map_path) if handoff_map_path is not None else None
+            ),
             "files": list(result.files),
             "video_track_count": result.video_track_count,
             "video_segment_count": result.video_segment_count,
@@ -630,6 +721,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
     print("明文草稿生成成功。")
     print("草稿名：{}".format(result.draft_name))
     print("输出目录：{}".format(result.output_dir))
+    print(
+        "交接地图：{}".format(
+            handoff_map_path if handoff_map_path is not None else "无"
+        )
+    )
     print(
         "轨道数：{}，片段数：{}，字幕数：{}".format(
             result.video_track_count,
@@ -776,6 +872,163 @@ def _cmd_register(args: argparse.Namespace) -> int:
     return 0
 
 
+def _print_snap_receipt(receipt: dict[str, Any]) -> None:
+    print("明文草稿智能修边完成（另存新文件，原初稿未改动）。")
+    print("输入计划：{}".format(receipt.get("input_plan")))
+    print("输出计划：{}".format(receipt.get("output_plan")))
+
+    asr = receipt.get("asr") or {}
+    asr_adjustments = asr.get("adjustments") or receipt.get("asr_adjustments") or []
+    print("ASR 防吃字修边明细（共 {} 处）：".format(len(asr_adjustments)))
+    if asr_adjustments:
+        for index, item in enumerate(asr_adjustments, start=1):
+            flags = []
+            if item.get("clamped_left"):
+                flags.append("入点封顶")
+            if item.get("clamped_right"):
+                flags.append("出点封顶")
+            flag_text = "，{}".format("、".join(flags)) if flags else ""
+            print(
+                "  {}. 轨道={} 片段#{} {}：源区间 {}s-{}s → {}s-{}s"
+                "（左扩 {}s / 右扩 {}s，入词={}，出词={}{}）".format(
+                    index,
+                    item.get("track"),
+                    item.get("segment_index"),
+                    item.get("name"),
+                    item.get("old_source_start_sec"),
+                    item.get("old_source_end_sec"),
+                    item.get("new_source_start_sec"),
+                    item.get("new_source_end_sec"),
+                    item.get("left_expand_sec"),
+                    item.get("right_expand_sec"),
+                    item.get("left_word"),
+                    item.get("right_word"),
+                    flag_text,
+                )
+            )
+    else:
+        print("  无")
+
+    motion = receipt.get("motion") or {}
+    motion_adjustments = motion.get("adjustments") or receipt.get("motion_adjustments") or []
+    print("Motion 避抽动/纯相位修边明细（共 {} 处）：".format(len(motion_adjustments)))
+    if motion_adjustments:
+        for index, item in enumerate(motion_adjustments, start=1):
+            print(
+                "  {}. 轨道={} 片段#{} {}：{}，源区间 {}s/{}s → {}s/{}s".format(
+                    index,
+                    item.get("track"),
+                    item.get("segment_index"),
+                    item.get("name"),
+                    item.get("action"),
+                    item.get("old_source_start_sec"),
+                    item.get("old_source_duration_sec"),
+                    item.get("new_source_start_sec"),
+                    item.get("new_source_duration_sec"),
+                )
+            )
+    else:
+        print("  无")
+
+    unfixable = receipt.get("unfixable_oscillating") or motion.get(
+        "unfixable_oscillating"
+    ) or []
+    print("unfixable_oscillating 换镜提醒（共 {} 处）：".format(len(unfixable)))
+    if unfixable:
+        for index, item in enumerate(unfixable, start=1):
+            print(
+                "  {}. 轨道={} 片段#{} {}（{} @ {}s/{}s）：{}".format(
+                    index,
+                    item.get("track"),
+                    item.get("segment_index"),
+                    item.get("name"),
+                    item.get("path"),
+                    item.get("source_start_sec"),
+                    item.get("source_duration_sec"),
+                    item.get("reason"),
+                )
+            )
+    else:
+        print("  无")
+
+    timeline = receipt.get("timeline") or {}
+    print("时间轴联动统计：")
+    print("  V1 正片末尾：{}s".format(timeline.get("v1_main_end_sec")))
+    print(
+        "  export_range 时长：{}".format(
+            timeline.get("export_range_duration_sec")
+            if timeline.get("export_range_duration_sec") is not None
+            else "无"
+        )
+    )
+    print(
+        "  字幕顺移：{} 条，V2 顺移：{} 条，右侧备选右移：{}s".format(
+            timeline.get("subtitles_total_shifted", 0),
+            timeline.get("v2_total_shifted", 0),
+            timeline.get("backup_total_shifted_sec", 0.0),
+        )
+    )
+
+    backup = receipt.get("backup_fill") or {}
+    if backup.get("enabled"):
+        print("右侧备选池灌装统计：")
+        print(
+            "  正片时长={}s，目标配额={} 条，已有手动备选={} 条，"
+            "可用候选={} 条，连拍去重剔除={} 条，实际追加={} 条".format(
+                backup.get("main_duration_sec"),
+                backup.get("target_quota"),
+                backup.get("existing_backup_count"),
+                backup.get("available_count"),
+                backup.get("deduped_burst_count"),
+                backup.get("added_backup_count"),
+            )
+        )
+        for index, item in enumerate(backup.get("added") or [], start=1):
+            print(
+                "  {}. {} @ {}s/{}s（桶={}，{}）".format(
+                    index,
+                    item.get("path"),
+                    item.get("source_start_sec"),
+                    item.get("source_duration_sec"),
+                    item.get("bucket"),
+                    item.get("note"),
+                )
+            )
+    else:
+        print("右侧备选池灌装：未启用（未传 --fill-backup）")
+
+
+def _cmd_snap(args: argparse.Namespace) -> int:
+    try:
+        receipt = snap_and_write_plan(
+            args.plan_json,
+            args.out,
+            asr_reports=args.asr_report,
+            motion_report=args.motion_report,
+            manifest_path=args.manifest,
+            media_dir=args.media_dir,
+            fill_backup=bool(args.fill_backup),
+            base_dir=args.base_dir,
+            max_asr_shift_sec=args.max_asr_shift,
+            backup_sec_per_clip=args.backup_sec_per_clip,
+            backup_target_count=args.backup_target_count,
+        )
+    except (PlainDraftError, OSError, ValueError) as exc:
+        message = "智能修边失败：{}".format(exc)
+        print(message, file=sys.stderr)
+        if args.json:
+            _print_json({"ok": False, "error": message})
+        return 1
+
+    if args.json:
+        payload = dict(receipt)
+        payload.setdefault("ok", True)
+        _print_json(payload)
+        return 0
+    _print_snap_receipt(receipt)
+    return 0
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ensure_utf8_stdio()
     parser = build_parser()
@@ -788,6 +1041,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_inspect(args)
     if args.command == "register":
         return _cmd_register(args)
+    if args.command == "snap":
+        return _cmd_snap(args)
     parser.print_usage(sys.stderr)
     return 2
 

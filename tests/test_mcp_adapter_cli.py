@@ -11,6 +11,7 @@ import io
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -116,14 +117,17 @@ class FakeClient:
 
 
 class CliTestCase(unittest.TestCase):
-    def assert_prompt_red_lines(self, prompt: str) -> None:
+    def assert_director_ironclad_rules(self, prompt: str) -> None:
         self.assertEqual(policy.validate_director_prompt(prompt), [])
+        self.assertIn("禁止自动添加段间转场", prompt)
+        self.assertIn("禁止多轮抽帧复核与反复自检", prompt)
+        self.assertIn("禁止执行报错后反复重试", prompt)
+
+    def assert_prompt_red_lines(self, prompt: str) -> None:
+        self.assert_director_ironclad_rules(prompt)
         # 禁抽帧复核（由 policy 导演铁律注入）
         self.assertIn("多轮抽帧", prompt)
         self.assertIn("自检", prompt)
-        self.assertIn("禁止多轮抽帧复核与反复自检", prompt)
-        # 禁自动转场
-        self.assertIn("禁止自动添加段间转场", prompt)
         # 禁新建滤镜层/调节层
         self.assertIn("调节层", prompt)
         self.assertIn("滤镜层", prompt)
@@ -884,6 +888,701 @@ class TestBridgeErrorGuidance(CliTestCase):
         payload = json.loads(stdout)
         self.assertFalse(payload["ok"])
         self.assertIn("测试策略拦截", payload["error"])
+
+
+class _InPlaceCliTestBase(CliTestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix="capcut_cli_edit_")
+        self.tmp_path = Path(self._tmp.name)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def make_handoff_map(self):
+        return {
+            "schema_version": "1.0",
+            "draft_name": "口播精剪老稿",
+            "draft_id": "draft-001",
+            "output_dir": str(self.tmp_path),
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 60.0,
+            "total_duration_sec": 18.5,
+            "video_tracks": [
+                {
+                    "track_index": 0,
+                    "name": "main",
+                    "visible": True,
+                    "segments": [
+                        {
+                            "segment_index": 0,
+                            "segment_id": "seg-main-0",
+                            "material_id": "mat-0",
+                            "name": "clip_01.mp4",
+                            "path": "D:/media/clip_01.mp4",
+                            "role": "main",
+                            "bucket": "main",
+                            "visible": True,
+                            "mute": False,
+                            "volume": 1.0,
+                            "is_backup": False,
+                            "source_start_sec": 0.0,
+                            "source_duration_sec": 6.0,
+                            "source_end_sec": 6.0,
+                            "target_start_sec": 0.0,
+                            "target_duration_sec": 6.0,
+                            "target_end_sec": 6.0,
+                        }
+                    ],
+                }
+            ],
+            "subtitles": [],
+            "backup_segments": [],
+            "pending_refinements": [],
+        }
+
+    def write_handoff_map(self):
+        path = self.tmp_path / "handoff_map.json"
+        path.write_text(
+            json.dumps(self.make_handoff_map(), ensure_ascii=False), encoding="utf-8"
+        )
+        return path
+
+    def make_media(self, name="new_clip.mp4"):
+        path = self.tmp_path / name
+        path.write_bytes(b"fake media")
+        return path
+
+
+class TestInPlaceEditCli(_InPlaceCliTestBase):
+    def test_help_outputs_cover_edit_and_append_broll(self):
+        for sub in ("edit", "append-broll"):
+            proc = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), sub, "--help"],
+                cwd=str(_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("--project-id", proc.stdout)
+            self.assertIn("--handoff-map", proc.stdout)
+            self.assertIn("--dry-run", proc.stdout)
+            self.assertIn("--confirm", proc.stdout)
+            self.assertIn("--json", proc.stdout)
+            self.assertIn("单轮", proc.stdout)
+            if sub == "edit":
+                for expected in (
+                    "--spec-json",
+                    "--replace-target",
+                    "--replace-with",
+                    "--delete-target",
+                    "--ripple",
+                    "--add-title",
+                    "--title-start",
+                    "--title-duration",
+                    "--title-top-pct",
+                    "10%",
+                    "20%",
+                ):
+                    self.assertIn(expected, proc.stdout)
+            else:
+                self.assertIn("--spec-json", proc.stdout)
+                self.assertIn("--prefer-zero-credits", proc.stdout)
+                self.assertIn("路线 3", proc.stdout)
+
+        top_proc = subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), "--help"],
+            cwd=str(_ROOT),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+        )
+        self.assertEqual(top_proc.returncode, 0, top_proc.stderr)
+        self.assertIn("edit", top_proc.stdout)
+        self.assertIn("append-broll", top_proc.stdout)
+        self.assertIn("-100147", top_proc.stdout)
+        self.assertIn("video_stable matrix path escapes the draft root", top_proc.stdout)
+        self.assertIn("手动开启", top_proc.stdout)
+
+    def test_edit_dry_run_with_spec_json_and_handoff_map_zero_connection(self):
+        hm_path = self.write_handoff_map()
+        media = self.make_media()
+        spec = {
+            "operations": [
+                {
+                    "op": "replace_clip",
+                    "segment_id": "seg-main-0",
+                    "replacement_path": str(media),
+                    "source_start_sec": 0.5,
+                    "source_duration_sec": 2.0,
+                },
+                {
+                    "op": "delete_clip",
+                    "track_index": 0,
+                    "segment_index": 0,
+                    "ripple": False,
+                },
+                {
+                    "op": "trim_clip",
+                    "clip_name": "clip_01.mp4",
+                    "trim_start_sec": 0.5,
+                },
+                {
+                    "op": "add_title",
+                    "text": "开场标题",
+                    "target_start_sec": 1.0,
+                    "duration_sec": 2.5,
+                    "top_margin_pct": 12.0,
+                },
+            ]
+        }
+        boom = BoomFactory()
+        code, stdout, stderr = run_cli(
+            [
+                "edit",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(spec, ensure_ascii=False),
+                "--dry-run",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["command"], "edit")
+        self.assertTrue(payload["dry_run"])
+        self.assertFalse(payload["connected"])
+        self.assertEqual(payload["credits_spent"], 0)
+        self.assertTrue(payload["handoff_map_loaded"])
+        self.assertEqual(len(payload["operations"]), 4)
+        self.assertEqual(len(payload["attachments"]), 1)
+        self.assertEqual(payload["project_name"], "口播精剪老稿")
+        self.assertIn("50", payload["estimated_credits"])
+        self.assertEqual(
+            payload["visual_verify_reminder"], workflows.VISUAL_VERIFY_REMINDER
+        )
+        prompt = payload["director_prompt"]
+        self.assert_director_ironclad_rules(prompt)
+        self.assertIn("草稿名「口播精剪老稿」", prompt)
+        self.assertIn("开场标题", prompt)
+        self.assertIn("12%", prompt)
+        self.assertIn("clip_01.mp4", prompt)
+
+    def test_edit_shortcut_params_dry_run_zero_connection(self):
+        hm_path = self.write_handoff_map()
+        media = self.make_media()
+        boom = BoomFactory()
+        code, stdout, stderr = run_cli(
+            [
+                "edit",
+                "--handoff-map",
+                str(hm_path),
+                "--replace-target",
+                "clip_01.mp4",
+                "--replace-with",
+                str(media),
+                "--track-index",
+                "0",
+                "--segment-index",
+                "0",
+                "--source-start",
+                "0.2",
+                "--source-duration",
+                "2.0",
+                "--delete-target",
+                "clip_01.mp4",
+                "--add-title",
+                "花字标题",
+                "--title-start",
+                "0",
+                "--title-duration",
+                "3",
+                "--title-top-pct",
+                "15",
+                "--title-style",
+                "白色加粗",
+                "--dry-run",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["command"], "edit")
+        self.assertFalse(payload["connected"])
+        self.assertEqual(payload["credits_spent"], 0)
+        self.assertEqual(len(payload["operations"]), 3)
+        self.assertEqual(
+            [op["op"] for op in payload["operations"]],
+            ["replace_clip", "delete_clip", "add_title"],
+        )
+        self.assertEqual(len(payload["attachments"]), 1)
+        prompt = payload["director_prompt"]
+        self.assert_director_ironclad_rules(prompt)
+        self.assertIn("花字标题", prompt)
+        self.assertIn("白色加粗", prompt)
+        self.assertIn("15%", prompt)
+
+    def test_edit_without_confirm_safely_refused_zero_connection(self):
+        hm_path = self.write_handoff_map()
+        media = self.make_media()
+        boom = BoomFactory()
+        base = [
+            "edit",
+            "--handoff-map",
+            str(hm_path),
+            "--replace-target",
+            "clip_01.mp4",
+            "--replace-with",
+            str(media),
+        ]
+        code, stdout, stderr = run_cli(
+            base, client_factory=boom, transport_factory=boom
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        self.assertIn("安全拒绝", stderr)
+        self.assertIn("--confirm", stderr)
+
+        code, stdout, _ = run_cli(
+            base + ["--json"], client_factory=boom, transport_factory=boom
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("--confirm", payload["error"])
+
+    def test_edit_confirm_with_fake_client_and_draft_name_fallback(self):
+        hm_path = self.write_handoff_map()
+        media = self.make_media()
+        fake = FakeClient(
+            projects={
+                "projects": [
+                    {"projectId": "pid-draft-001", "name": "口播精剪老稿"},
+                ]
+            }
+        )
+        spec = [
+            {
+                "op": "replace_clip",
+                "clip_desc": "片段A",
+                "replacement_path": str(media),
+                "source_duration_sec": 2.0,
+            },
+            {
+                "op": "add_title",
+                "text": "开场标题",
+                "target_start_sec": 0.0,
+                "duration_sec": 2.0,
+            },
+        ]
+        code, stdout, stderr = run_cli(
+            [
+                "edit",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(spec, ensure_ascii=False),
+                "--confirm",
+                "--json",
+            ],
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.list_calls), 1)
+        self.assertEqual(fake.list_calls[0]["query"], "口播精剪老稿")
+        self.assertEqual(len(fake.submit_calls), 1)
+        call = fake.submit_calls[0]
+        self.assertEqual(call["project_id"], "pid-draft-001")
+        self.assertEqual(call["project_name"], "口播精剪老稿")
+        self.assertTrue(call["detach_conversation"])
+        self.assertTrue(call["poll"])
+        self.assertTrue(call["enforce_director_clauses"])
+        self.assertEqual(
+            [item["path"] for item in call["attachments"]], [str(media)]
+        )
+        self.assert_director_ironclad_rules(call["user_request"])
+        self.assertTrue(fake.closed)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["command"], "edit")
+        self.assertFalse(payload["dry_run"])
+        self.assertTrue(payload["handoff_map_loaded"])
+        self.assertEqual(payload["project_id"], "pid-draft-001")
+        self.assertEqual(payload["task_result"]["taskId"], "task-001")
+
+    def test_edit_confirm_real_client_with_mock_transport_single_submission(self):
+        hm_path = self.write_handoff_map()
+        media = self.make_media()
+        transport = InMemoryMockTransport(auto_connect=False)
+        transport.register_tool(
+            "open_and_submit_task",
+            {"taskId": "task-edit-99", "status": "running"},
+        )
+        transport.register_tool(
+            "get_task",
+            {"status": "completed", "finalMessage": "原地续剪完成"},
+        )
+        code, stdout, stderr = run_cli(
+            [
+                "edit",
+                "--project-id",
+                "pid-edit-9",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(
+                    [
+                        {
+                            "op": "replace_clip",
+                            "segment_id": "seg-main-0",
+                            "replacement_path": str(media),
+                            "source_duration_sec": 2.0,
+                        },
+                        {
+                            "op": "add_title",
+                            "text": "标题",
+                            "target_start_sec": 0.0,
+                            "duration_sec": 2.0,
+                        },
+                    ],
+                    ensure_ascii=False,
+                ),
+                "--confirm",
+                "--json",
+            ],
+            transport_factory=lambda: transport,
+        )
+        self.assertEqual(code, 0, stderr)
+        tool_names = [record["tool_name"] for record in transport.call_history]
+        self.assertEqual(tool_names, ["open_and_submit_task", "get_task"])
+        submit_args = transport.call_history[0]["arguments"]
+        self.assertEqual(submit_args["projectId"], "pid-edit-9")
+        self.assertEqual(submit_args["kind"], "editor")
+        self.assertTrue(submit_args["preserveWindowLayout"])
+        self.assertNotIn("skillVersion", submit_args)
+        self.assert_director_ironclad_rules(submit_args["user_request"])
+        self.assertEqual(
+            [item["path"] for item in submit_args["attachments"]], [str(media)]
+        )
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["task_result"]["status"], "completed")
+        self.assertEqual(payload["task_result"]["final_message"], "原地续剪完成")
+
+    def test_edit_rejects_bad_title_pct_and_hidden_stabilize_before_connect(self):
+        boom = BoomFactory()
+        code, stdout, _ = run_cli(
+            [
+                "edit",
+                "--add-title",
+                "标题",
+                "--title-start",
+                "0",
+                "--title-duration",
+                "2",
+                "--title-top-pct",
+                "25",
+                "--dry-run",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("top_margin_pct", payload["error"])
+        self.assertIn("10", payload["error"])
+        self.assertIn("20", payload["error"])
+
+        code, stdout, _ = run_cli(
+            [
+                "edit",
+                "--spec-json",
+                json.dumps(
+                    [
+                        {
+                            "op": "delete_clip",
+                            "clip_desc": "片段A",
+                            "stabilize": "推荐",
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                "--dry-run",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("-100147", payload["error"])
+        self.assertIn(
+            "video_stable matrix path escapes the draft root", payload["error"]
+        )
+        self.assertIn("手动开启", payload["error"])
+
+
+class TestAppendBrollCli(_InPlaceCliTestBase):
+    def make_broll_spec(self, count):
+        items = []
+        for index in range(count):
+            path = self.tmp_path / f"broll_{index:02d}.mp4"
+            path.write_bytes(b"fake")
+            items.append(
+                {
+                    "path": str(path),
+                    "source_duration_sec": 1.0,
+                    "target_start_sec": float(index * 2),
+                }
+            )
+        return items
+
+    def test_append_broll_dry_run_with_handoff_map_zero_connection(self):
+        hm_path = self.write_handoff_map()
+        items = self.make_broll_spec(3)
+        boom = BoomFactory()
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(items, ensure_ascii=False),
+                "--dry-run",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["command"], "append-broll")
+        self.assertEqual(payload["route"], "route_1")
+        self.assertTrue(payload["dry_run"])
+        self.assertFalse(payload["connected"])
+        self.assertEqual(payload["credits_spent"], 0)
+        self.assertEqual(payload["broll_count"], 3)
+        self.assertTrue(payload["handoff_map_loaded"])
+        self.assertEqual(len(payload["attachments"]), 3)
+        self.assertEqual(payload["project_name"], "口播精剪老稿")
+        self.assertIn("50", payload["estimated_credits"])
+        self.assertEqual(
+            payload["visual_verify_reminder"], workflows.VISUAL_VERIFY_REMINDER
+        )
+        prompt = payload["director_prompt"]
+        self.assert_director_ironclad_rules(prompt)
+        self.assertIn("草稿名「口播精剪老稿」", prompt)
+        self.assertIn("全部 B-roll 强制静音", prompt)
+
+    def test_append_broll_without_confirm_safely_refused_zero_connection(self):
+        hm_path = self.write_handoff_map()
+        items = self.make_broll_spec(2)
+        boom = BoomFactory()
+        base = [
+            "append-broll",
+            "--handoff-map",
+            str(hm_path),
+            "--spec-json",
+            json.dumps({"broll_items": items}, ensure_ascii=False),
+        ]
+        code, stdout, stderr = run_cli(
+            base, client_factory=boom, transport_factory=boom
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        self.assertIn("安全拒绝", stderr)
+        self.assertIn("--confirm", stderr)
+
+        code, stdout, _ = run_cli(
+            base + ["--json"], client_factory=boom, transport_factory=boom
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("--confirm", payload["error"])
+
+    def test_append_broll_confirm_real_client_with_mock_transport(self):
+        hm_path = self.write_handoff_map()
+        items = self.make_broll_spec(2)
+        transport = InMemoryMockTransport(auto_connect=False)
+        transport.register_tool(
+            "open_and_submit_task",
+            {"taskId": "task-broll-1", "status": "running"},
+        )
+        transport.register_tool(
+            "get_task",
+            {"status": "completed", "finalMessage": "B-roll 追加完成"},
+        )
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--project-id",
+                "pid-broll-1",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps({"clips": items}, ensure_ascii=False),
+                "--confirm",
+                "--json",
+            ],
+            transport_factory=lambda: transport,
+        )
+        self.assertEqual(code, 0, stderr)
+        tool_names = [record["tool_name"] for record in transport.call_history]
+        self.assertEqual(tool_names, ["open_and_submit_task", "get_task"])
+        submit_args = transport.call_history[0]["arguments"]
+        self.assertEqual(submit_args["projectId"], "pid-broll-1")
+        self.assertEqual(submit_args["kind"], "editor")
+        self.assertTrue(submit_args["preserveWindowLayout"])
+        self.assertNotIn("skillVersion", submit_args)
+        self.assert_director_ironclad_rules(submit_args["user_request"])
+        self.assertIn("草稿名「口播精剪老稿」", submit_args["user_request"])
+        self.assertEqual(len(submit_args["attachments"]), 2)
+        payload = json.loads(stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["route"], "route_1")
+        self.assertEqual(payload["broll_count"], 2)
+        self.assertTrue(payload["handoff_map_loaded"])
+        self.assertEqual(payload["task_result"]["status"], "completed")
+
+    def test_append_broll_over_limit_and_zero_credit_blocked_before_connect(self):
+        hm_path = self.write_handoff_map()
+        eleven = self.make_broll_spec(11)
+        boom = BoomFactory()
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(eleven, ensure_ascii=False),
+                "--confirm",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["route"], "route_3")
+        self.assertEqual(payload["broll_count"], 11)
+        self.assertEqual(payload["recommended_route"], "route_3")
+        self.assertEqual(payload["paste_guide"], workflows.ROUTE_3_PASTE_GUIDE)
+        self.assertIn("路线 3", payload["error"])
+        self.assertIn("10", payload["error"])
+        self.assertIn("0 积分", payload["error"])
+        self.assertIn(workflows.ROUTE_3_PASTE_GUIDE, stderr)
+        self.assertIn("troubleshooting", payload)
+        self.assertEqual(payload["troubleshooting"], workflows.ROUTE_3_PASTE_GUIDE)
+
+        three = self.make_broll_spec(3)
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps({"items": three}, ensure_ascii=False),
+                "--prefer-zero-credits",
+                "--confirm",
+                "--json",
+            ],
+            client_factory=boom,
+            transport_factory=boom,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertEqual(boom.calls, 0)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["route"], "route_3")
+        self.assertEqual(payload["broll_count"], 3)
+        self.assertTrue(payload["prefer_zero_credits"])
+        self.assertEqual(payload["recommended_route"], "route_3")
+        self.assertEqual(payload["paste_guide"], workflows.ROUTE_3_PASTE_GUIDE)
+        self.assertIn("0 积分", payload["error"])
+        self.assertIn(workflows.ROUTE_3_PASTE_GUIDE, stderr)
+
+    def test_append_broll_bridge_error_gives_troubleshooting_guide(self):
+        hm_path = self.write_handoff_map()
+        items = self.make_broll_spec(2)
+        fake = FakeClient(
+            raise_on_submit=policy.TransportError("暂时无法连接剪映，请稍后重试")
+        )
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--project-id",
+                "pid-broll-err",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(items, ensure_ascii=False),
+                "--confirm",
+                "--json",
+            ],
+            client_factory=lambda: fake,
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("暂时无法连接剪映", stderr)
+        self.assertIn("确认剪映专业版已打开并完全初始化", stderr)
+        self.assertIn("python scripts/env_check.py --json", stderr)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["ok"])
+        self.assertIn("确认剪映专业版已打开并完全初始化", payload["troubleshooting"])
+        self.assertIn("python scripts/env_check.py --json", payload["troubleshooting"])
+
+    def test_append_broll_draft_name_fallback_resolves_project(self):
+        hm_path = self.write_handoff_map()
+        items = self.make_broll_spec(1)
+        fake = FakeClient(
+            projects={
+                "projects": [
+                    {"projectId": "pid-broll-by-name", "name": "口播精剪老稿"},
+                ]
+            }
+        )
+        code, stdout, stderr = run_cli(
+            [
+                "append-broll",
+                "--handoff-map",
+                str(hm_path),
+                "--spec-json",
+                json.dumps(items, ensure_ascii=False),
+                "--confirm",
+                "--json",
+            ],
+            client_factory=lambda: fake,
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertEqual(len(fake.list_calls), 1)
+        self.assertEqual(fake.list_calls[0]["query"], "口播精剪老稿")
+        self.assertEqual(len(fake.submit_calls), 1)
+        self.assertEqual(fake.submit_calls[0]["project_id"], "pid-broll-by-name")
+        self.assertEqual(fake.submit_calls[0]["project_name"], "口播精剪老稿")
 
 
 if __name__ == "__main__":

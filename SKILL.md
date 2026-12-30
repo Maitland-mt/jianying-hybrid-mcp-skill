@@ -2,15 +2,15 @@
 name: capcut-dual-engine-editor
 display_name: 剪映双引擎剪辑助手
 display_name_en: JianYing Dual-Engine Editor
-version: 0.3.0
+version: 0.3.1
 metadata:
-  version: "0.3.0"
+  version: "0.3.1"
 category: design-media
 description: 面向 Windows 剪映专业版（Jianying Pro 11.9.1+，实测基线 12.1.0.15067）的合规双引擎剪映剪辑技能（MCP + 本地明文草稿）。支持口播粗剪、纯风景片、自动字幕、B-roll 叠轨、光流抖动与曝光检出、竖拍 rotation 矫正、采访响度均衡与 safe_gain_db 防削波；采用「本地 0 积分大脑 + 引擎 1 明文草稿首剪 + 引擎 2 @capcut/jianying-mcp@0.8.118 一行精修与 0 积分导出 + 4 道护栏」架构。
 allowed-tools: Bash,Read,Write,Edit,Glob,Grep
 ---
 
-# 剪映双引擎剪辑助手（v0.3.0）
+# 剪映双引擎剪辑助手（v0.3.1）
 
 > **使用前提**：**必须整仓拷贝**本仓库，所有命令均在 `SKILL.md` 所在目录（安装根目录）执行。
 > **MCP 安全红线**：**严禁注册进宿主 MCP 配置，只能通过 `scripts/mcp_adapter/` 调用。**
@@ -28,11 +28,12 @@ allowed-tools: Bash,Read,Write,Edit,Glob,Grep
 ---
 
 ## 二、只读勘察先行与确认状态机
-**严禁看画面反推议程顺序，严禁开工盲问六项简报。** 拿到素材后先秒跑 `env_check.py` + `media.py probe-dir`（大素材池 `>8` 条再跑 `overview` 快筛并落盘轻量 `clip_manifest.json`，0 积分只读）：
+**严禁看画面反推议程顺序，严禁开工盲问六项简报。** 拿到素材后先秒跑 `env_check.py` + `media.py probe-dir`（自动初始化 100% 骨架版 `clip_manifest.json`；大素材池 `>8` 条再跑 `overview` 快筛补全，0 积分只读）：
 - **首轮信息不全** → 展示【开工卡】并立即停步；
 - **信息已齐** → 按形态硬分流跑只读分析：**纯文字通稿 / 纯静音画面严禁运行 `asr.py` 与 `loudness.py`**；有口播/文案停【确认卡 ①】，纯画面（如 `scenic`）停精简合并确认卡；
 - **确认卡 ① 通过**（且未选“一步直接出完整稿”）→ 展示【确认卡 ②】并立即停步；收到明确确认后才执行 `cli.py build`。用户已确认且 validate 为 0 错误直接进入 `cli.py build`，严禁重复要求确认。
 - **受访者称呼规则**：已有姓名直接用；未知时按“衣着特征+称呼”标注（如「黄色上衣阿姨（村民）」），确认卡 ① 统一沿用。
+> **v0.3.1 标准工序**：全池建账（`media.py probe-dir` 自动初始化 100% 骨架版 `clip_manifest.json` ＋ 全量 `motion.py scan-dir` 增量缓存与 `--workers` 并行扫描）→ 写初稿 → `cli.py snap`（含 `--asr-report` / `--motion-report` / `--fill-backup` 输出新文件）→ 含采访跑 `loudness.py --plan` → 独立 `cli.py validate` → 独立 `cli.py build`。**严禁将 `cli.py validate` 与 `cli.py build` 串成同一条复合命令**（必须分步独立执行，读完 `validate` 告警再决定是否修边或建稿）。
 
 ### 三张极简确认卡正文
 
@@ -82,14 +83,14 @@ allowed-tools: Bash,Read,Write,Edit,Glob,Grep
 |---|---|---|---|
 | **本地大脑** | `scripts/brain/` | 0 | `ffprobe/ffmpeg` 探测、接触表/帧条、纯 CPU 光流扫抖动/曝光、离线 ASR 谷底吸附、响度 dB、人脸构图 |
 | **引擎 1** | `scripts/plain_draft/` | 0 | 新建首剪草稿：不限素材数、众数帧率、动态铺满、轨/片段闭眼隐藏、`export_range`、dB 与静音、单轨字幕 |
-| **引擎 2** | `scripts/mcp_adapter/` | 0～38 | 官方 MCP 精修与导出：零历史单轮批量调光（约 24 分）、少量老稿叠轨、0 积分静默导出（防抖暂提示剪映手动开） |
+| **引擎 2** | `scripts/mcp_adapter/` | 0～38 | 官方 MCP 精修与导出：零历史单轮批量调光（约 24 分）、明文 `handoff_map.json` 定位 `edit` 局部换镜/删改/顶部 `10%–20%` 避脸花字标题与 `append-broll`（`≤10` 条路线 1，`>10` 条拦截引导 0 积分路线 3）、0 积分静默导出（防抖因剪映 `12.1+` Agent `-100147` 平台限制维持拦截，提示剪映内手动开启） |
 
 ### 1. 本地大脑（`scripts/brain/`）
 ```powershell
 python scripts/brain/media.py probe "<素材路径>" --out media_info.json
-python scripts/brain/media.py probe-dir "<素材目录>" --out media_dir.json --output-index media_index.json
+python scripts/brain/media.py probe-dir "<素材目录>" --out media_dir.json --output-index media_index.json   # 自动初始化 100% 骨架 clip_manifest.json
 python scripts/brain/media.py overview "<素材目录>" "<总览输出目录>"   # >8 条快筛后落 clip_manifest.json，禁自写抽图脚本
-python scripts/brain/motion.py scan-dir "<素材目录>" --skip-long-sec 180 --exclude "<采访原片>" --out motion_report.json   # 新建独立scratch禁复用旧缓存，禁逐条循环
+python scripts/brain/motion.py scan-dir "<素材目录>" --skip-long-sec 180 --exclude "<采访原片>" --out motion_report.json   # 全量扫描，同项目增量缓存复用、--workers 并行；新项目建独立 scratch，禁逐条循环
 python scripts/brain/loudness.py --plan edit_plan.json --target-lufs -14.5 --out loudness.json   # 方案A分段测算；单条整片仍可用 <素材> --interview
 python scripts/brain/media.py sheet "<素材路径>" sheet.jpg --count 6 --columns 3; python scripts/brain/media.py strip "<素材路径>" strip.jpg --count 8
 python scripts/brain/select.py "<素材目录或单文件>" --output select_report.json   # 运动加 --trait is_action
@@ -97,17 +98,18 @@ python scripts/brain/asr.py "<采访素材路径>" --model base --snap-silence -
 python scripts/brain/frame.py --media-index media_index.json --shots shots.json --canvas 1080x1920 --out framing.json
 ```
 
-> **按形态硬分流**：纯文字通稿/纯静音**严禁跑 `asr.py`/`loudness.py`**；大素材池（`>8` 条）先 `probe-dir`+`overview` 落 `clip_manifest.json`；**含视频画面模式（含 `default.md`/`scenic.md`）均须新建独立 `scratch` 跑 `motion.py scan-dir` 并在 `validate`/`build` 传 `--motion-report`**，禁仅凭 `overview` 盲填起止点。A-roll 工序：定刀口→`loudness.py --plan` 分段测算→回填 `safe_gain_db`→`validate`/`build` 传双报告。`frame.py` 仅特写/偏边/遮挡启用。Windows Bash 传正斜杠路径或目录。
+> **按形态硬分流**：纯文字通稿/纯静音**严禁跑 `asr.py`/`loudness.py`**；大素材池（`>8` 条）先 `probe-dir`+`overview` 补全 `clip_manifest.json`；**含视频画面模式（含 `default.md`/`scenic.md`）均须新建独立 `scratch` 跑全量 `motion.py scan-dir`（增量缓存、`--workers` 并行）并在 `validate`/`build` 传 `--motion-report`**，禁仅凭 `overview` 盲填起止点。A-roll 工序：定刀口→`cli.py snap` 修边/灌备选→`loudness.py --plan` 分段测算→回填 `safe_gain_db`→`validate`/`build` 传双报告。`frame.py` 仅特写/偏边/遮挡启用。Windows Bash 传正斜杠路径或目录。
 
 ### 2. 引擎 1：0 积分明文建稿（`scripts/plain_draft/`）
 ```powershell
 python scripts/plain_draft/cli.py validate edit_plan.json --motion-report motion_report.json --loudness-report loudness.json --json   # 激活非阻塞防呆；通过后停步等确认
-python scripts/plain_draft/cli.py build edit_plan.json --motion-report motion_report.json --loudness-report loudness.json     # 默认草稿目录（支持 --draft-root）
+python scripts/plain_draft/cli.py build edit_plan.json --motion-report motion_report.json --loudness-report loudness.json     # 默认草稿目录（支持 --draft-root），自动落盘明文 handoff_map.json
+python scripts/plain_draft/cli.py snap edit_plan.json --out edit_plan_snapped.json --asr-report asr.json --motion-report motion_report.json --fill-backup --json   # 输出新文件，绝不覆盖原初稿
 python scripts/plain_draft/cli.py register "<草稿目录路径>" --json  # 仅彻底退出剪映+托盘且经用户明确同意后显式执行
 python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只读头字节 { 与 Timelines/，绝不解密
 ```
 
-> **建稿纪律**：**禁止 Agent 自行加 `--no-verify`**；非默认 `--draft-root` 须先获确认。`validate` 严禁在确认卡 ① 前提前执行；回执含 `STOP_IF_UNCONFIRMED` 时尚未确认须立即停步、严禁顺手追加响度或重渲染自检循环，已确认且 0 错误则直进 `cli.py build`。`cli.py build` 严禁自动触碰 `root_meta_info.json`，绝不未经同意自动调用 `cli.py register`。
+> **建稿纪律**：**禁止 Agent 自行加 `--no-verify`**；非默认 `--draft-root` 须先获确认。`cli.py validate` 与 `cli.py build` 严禁串成同一条复合命令（必须分步独立执行）。`validate` 严禁在确认卡 ① 前提前执行；回执含 `STOP_IF_UNCONFIRMED` 时尚未确认须立即停步、严禁顺手追加响度或重渲染自检循环，已确认且 0 错误则直进 `cli.py build`。`cli.py build` 严禁自动触碰 `root_meta_info.json`，绝不未经同意自动调用 `cli.py register`。
 
 ```json
 {
@@ -118,25 +120,14 @@ python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只
   "export_range": { "start_sec": 0.0, "end_sec": 4.0 },
   "subtitles_visible": true,
   "video_tracks": [
-    {
-      "name": "主轨",
-      "segments": [{
-        "path": "D:/path/to/clip_interview.mp4",
-        "source_start_sec": 1.0, "source_duration_sec": 4.0,
-        "target_start_sec": 0.0, "target_duration_sec": 4.0,
-        "volume_db": 12.0, "mute": false, "auto_landscape_fill": true
-      }]
-    },
-    {
-      "name": "B-roll静音叠轨",
-      "visible": false,
-      "segments": [{
-        "path": "D:/path/to/clip_broll.mp4",
-        "source_start_sec": 2.0, "source_duration_sec": 3.0,
-        "target_start_sec": 1.0, "target_duration_sec": 3.0,
-        "mute": true, "visible": false, "auto_landscape_fill": true
-      }]
-    }
+    { "name": "主轨", "segments": [{
+        "path": "D:/path/to/clip_interview.mp4", "source_start_sec": 1.0, "source_duration_sec": 4.0,
+        "target_start_sec": 0.0, "target_duration_sec": 4.0, "volume_db": 12.0, "mute": false, "auto_landscape_fill": true
+      }] },
+    { "name": "B-roll静音叠轨", "visible": false, "segments": [{
+        "path": "D:/path/to/clip_broll.mp4", "source_start_sec": 2.0, "source_duration_sec": 3.0,
+        "target_start_sec": 1.0, "target_duration_sec": 3.0, "mute": true, "visible": false, "auto_landscape_fill": true
+      }] }
   ],
   "subtitles": [{ "text": "可双击编辑的默认中文字幕", "target_start_sec": 0.2, "target_duration_sec": 3.5, "transform_y": -0.78 }]
 }
@@ -148,11 +139,13 @@ python scripts/plain_draft/cli.py inspect "<草稿目录路径>"           # 只
 
 > **安全红线**：**严禁注册进宿主 MCP 配置，只能通过 `scripts/mcp_adapter/` 调用**（严禁在宿主 Agent 自己的 MCP 配置里直接注册 `@capcut/jianying-mcp`）。
 
-- 授权前先确认 `package_lock` 与 `bridge` 均非 `WARN`/`ERROR`；主打**零历史单轮批量调光**（1–12 参数约 24 分、续聊约 38+ 分；剪映将「曝光」映射为「调节 → 光感 `light_sensation`」；防抖暂禁走 CLI，请提示剪映内手动开启）：
+- 授权前先确认 `package_lock` 与 `bridge` 均非 `WARN`/`ERROR`；主打**零历史单轮批量调光**（1–12 参数约 24 分、续聊约 38+ 分；剪映将「曝光」映射为「调节 → 光感 `light_sensation`」）；**密文稿原地续剪**：`cli.py build` 自动落盘明文 `handoff_map.json`，用 `scripts/mcp_adapter/cli.py edit --handoff-map handoff_map.json` 做局部换镜/删改/顶部 `10%–20%` 避脸花字标题，`append-broll` 在 `≤10` 条走路线 1、`>10` 条拦截引导 0 积分路线 3；防抖因剪映 `12.1+` Agent `-100147` 平台限制维持拦截，提示剪映内手动开启：
 
 ```powershell
 python scripts/mcp_adapter/cli.py estimate --stabilize --adjust 3 --json
 python scripts/mcp_adapter/cli.py polish --project-name "<草稿名>" --spec-json polish_spec.json --dry-run
+python scripts/mcp_adapter/cli.py edit --handoff-map handoff_map.json --spec-json edit_spec.json --dry-run
+python scripts/mcp_adapter/cli.py append-broll --handoff-map handoff_map.json --spec-json broll.json --dry-run
 # 获用户明确同意扣分后，再附 --confirm 执行；0 积分静默导出用 export 子命令
 ```
 

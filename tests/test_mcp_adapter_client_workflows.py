@@ -40,21 +40,33 @@ from scripts.mcp_adapter.transport import (
     StdioMcpTransport,
 )
 from scripts.mcp_adapter.workflows import (
+    ALLOWED_IN_PLACE_EDIT_OPS,
     BrollClipSpec,
+    DEFAULT_TITLE_TOP_PCT,
+    HANDOFF_MAP_SCHEMA_VERSION,
+    ROUTE_1_MAX_BROLL,
     ROUTE_1_NAME,
     ROUTE_3_NAME,
     ROUTE_3_PASTE_GUIDE,
+    STABILIZE_DISABLED_MESSAGE,
+    TITLE_TOP_MAX_PCT,
+    TITLE_TOP_MIN_PCT,
     RouteDecision,
     VISUAL_VERIFY_REMINDER,
     _coerce_aligner_start,
     _parse_aligner_result,
     choose_broll_route,
+    compile_broll_route_1_prompt,
+    compile_in_place_edit_prompt,
     execute_broll_append,
     execute_broll_route_1,
     execute_broll_route_3,
+    load_handoff_map,
     normalize_broll_items,
+    resolve_handoff_segment,
     run_clip_color_adjust,
     run_clip_stabilization,
+    run_in_place_edit,
     run_zero_credit_export,
 )
 from scripts.plain_draft.engine import build_and_write_draft
@@ -2289,6 +2301,515 @@ class TestSecurityAuditRegressions(AdapterTestBase):
             transport.call_history[0]["arguments"]["requestId"],
             transport.call_history[1]["arguments"]["requestId"],
         )
+
+
+class TestInPlaceEditAndHandoff(AdapterTestBase):
+    """v0.3.1 中途原地续剪、交接地图与防抖结论 B（全程纯 Mock，0 积分）。"""
+
+    def make_handoff_map(self, *, duplicate_name=False):
+        second_name = "clip_02.mp4"
+        return {
+            "schema_version": HANDOFF_MAP_SCHEMA_VERSION,
+            "draft_name": "口播精剪老稿",
+            "draft_id": "draft-001",
+            "output_dir": str(self.tmp_path),
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 60.0,
+            "total_duration_sec": 18.5,
+            "export_range": {"start_sec": 0.0, "duration_sec": 18.5, "end_sec": 18.5},
+            "video_tracks": [
+                {
+                    "track_index": 0,
+                    "name": "main",
+                    "visible": True,
+                    "segments": [
+                        {
+                            "segment_index": 0,
+                            "segment_id": "seg-main-0",
+                            "material_id": "mat-0",
+                            "name": "clip_01.mp4",
+                            "path": "D:/media/clip_01.mp4",
+                            "role": "main",
+                            "bucket": "main",
+                            "visible": True,
+                            "mute": False,
+                            "volume": 1.0,
+                            "is_backup": False,
+                            "source_start_sec": 0.0,
+                            "source_duration_sec": 6.0,
+                            "source_end_sec": 6.0,
+                            "target_start_sec": 0.0,
+                            "target_duration_sec": 6.0,
+                            "target_end_sec": 6.0,
+                        },
+                        {
+                            "segment_index": 1,
+                            "segment_id": "seg-main-1",
+                            "material_id": "mat-1",
+                            "name": second_name,
+                            "path": "D:/media/clip_02.mp4",
+                            "role": "main",
+                            "bucket": "main",
+                            "visible": True,
+                            "mute": False,
+                            "volume": 1.0,
+                            "is_backup": False,
+                            "source_start_sec": 1.0,
+                            "source_duration_sec": 5.5,
+                            "source_end_sec": 6.5,
+                            "target_start_sec": 6.0,
+                            "target_duration_sec": 5.5,
+                            "target_end_sec": 11.5,
+                        },
+                    ],
+                },
+                {
+                    "track_index": 1,
+                    "name": "B-roll对齐轨",
+                    "visible": True,
+                    "segments": [
+                        {
+                            "segment_index": 0,
+                            "segment_id": "seg-overlay-0",
+                            "material_id": "mat-2",
+                            "name": second_name if duplicate_name else "broll_01.mp4",
+                            "path": (
+                                "D:/media/broll_dup.mp4"
+                                if duplicate_name
+                                else "D:/media/broll_01.mp4"
+                            ),
+                            "role": "overlay",
+                            "bucket": "broll",
+                            "visible": True,
+                            "mute": True,
+                            "volume": 0.0,
+                            "is_backup": False,
+                            "source_start_sec": 0.0,
+                            "source_duration_sec": 2.0,
+                            "source_end_sec": 2.0,
+                            "target_start_sec": 12.0,
+                            "target_duration_sec": 2.0,
+                            "target_end_sec": 14.0,
+                        }
+                    ],
+                },
+            ],
+            "subtitles": [],
+            "backup_segments": [],
+            "pending_refinements": [],
+        }
+
+    def test_stabilize_message_conclusion_b_and_zero_transport(self):
+        for token in (
+            "-100147",
+            "video_stable matrix path escapes the draft root",
+            "手动开启",
+            "12.1+",
+            "防抖 → 推荐",
+        ):
+            self.assertIn(token, STABILIZE_DISABLED_MESSAGE)
+
+        transport = FakeTransport()
+        client = self.make_approved_client(transport)
+        with self.assertRaises(PolicyViolationError) as ctx:
+            run_clip_stabilization(
+                client, "p-stab", clip_desc="片段A", level="推荐", poll=False
+            )
+        self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+        self.assertEqual(transport.call_count, 0)
+        self.assertEqual(transport.connect_count, 0)
+
+    def test_load_handoff_map_from_dict_and_file_and_errors(self):
+        hm = self.make_handoff_map()
+        loaded = load_handoff_map(hm)
+        self.assertEqual(loaded["draft_name"], "口播精剪老稿")
+        self.assertIs(loaded["video_tracks"], hm["video_tracks"])
+
+        path = self.tmp_path / "handoff_map.json"
+        path.write_text(json.dumps(hm, ensure_ascii=False), encoding="utf-8")
+        loaded_path = load_handoff_map(str(path))
+        self.assertEqual(loaded_path["draft_id"], "draft-001")
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            load_handoff_map(str(self.tmp_path / "missing.json"))
+        self.assertIn("未找到 handoff_map 文件", str(ctx.exception))
+
+        bad_json = self.tmp_path / "bad.json"
+        bad_json.write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(PolicyViolationError) as ctx:
+            load_handoff_map(bad_json)
+        self.assertIn("不是合法 JSON", str(ctx.exception))
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            load_handoff_map({"draft_name": "缺轨道"})
+        self.assertIn("video_tracks", str(ctx.exception))
+
+        with self.assertRaises(PolicyViolationError):
+            load_handoff_map(123)
+
+    def test_resolve_handoff_segment_by_id_pair_and_clip_name(self):
+        hm = self.make_handoff_map()
+
+        by_id = resolve_handoff_segment(hm, segment_id="seg-main-1")
+        self.assertEqual(by_id["track_index"], 0)
+        self.assertEqual(by_id["track_name"], "main")
+        self.assertEqual(by_id["segment"]["segment_id"], "seg-main-1")
+        self.assertIn("轨道 0", by_id["target_desc"])
+        self.assertIn("main", by_id["target_desc"])
+        self.assertIn("clip_02.mp4", by_id["target_desc"])
+        self.assertIn("6.000~11.500s", by_id["target_desc"])
+        self.assertIn("1.000~6.500s", by_id["target_desc"])
+
+        by_pair = resolve_handoff_segment(hm, track_index=1, segment_index=0)
+        self.assertEqual(by_pair["segment"]["segment_id"], "seg-overlay-0")
+        self.assertIn("broll_01.mp4", by_pair["target_desc"])
+
+        by_name = resolve_handoff_segment(hm, clip_name="clip_02.mp4")
+        self.assertEqual(by_name["segment"]["segment_id"], "seg-main-1")
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            resolve_handoff_segment(hm, clip_name="no_such.mp4")
+        self.assertIn("未找到", str(ctx.exception))
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            resolve_handoff_segment(
+                self.make_handoff_map(duplicate_name=True), clip_name="clip_02.mp4"
+            )
+        message = str(ctx.exception)
+        self.assertIn("多条片段", message)
+        self.assertIn("track_index", message)
+        self.assertIn("segment_id", message)
+
+        with self.assertRaises(PolicyViolationError):
+            resolve_handoff_segment(hm)
+
+    def test_compile_in_place_edit_prompt_mixed_ops_and_rules(self):
+        hm = self.make_handoff_map()
+        replacement_a = self.tmp_path / "new_a.mp4"
+        replacement_b = self.tmp_path / "new_b.mp4"
+        replacement_a.write_bytes(b"fake")
+        replacement_b.write_bytes(b"fake")
+
+        operations = [
+            {
+                "op": "replace_clip",
+                "segment_id": "seg-main-1",
+                "replacement_path": str(replacement_a),
+                "source_start_sec": 0.5,
+                "mute": True,
+                "note": "换新镜头",
+            },
+            {
+                "type": "delete_clip",
+                "track_index": 1,
+                "segment_index": 0,
+                "ripple": False,
+            },
+            {
+                "action": "trim_clip",
+                "clip_name": "clip_01.mp4",
+                "trim_start_sec": 0.5,
+                "trim_end_sec": 1.0,
+            },
+            {
+                "op": "add_title",
+                "text": "三步搞定",
+                "target_start_sec": 1.0,
+                "duration_sec": 2.5,
+                "top_margin_pct": 12.0,
+                "style_hint": "白色加粗",
+            },
+            {
+                "op": "replace_clip",
+                "clip_desc": "片段X",
+                "replacement_path": str(replacement_a),
+                "source_duration_sec": 3.0,
+            },
+            {
+                "op": "replace_clip",
+                "clip_desc": "片段Y",
+                "replacement_path": str(replacement_b),
+                "source_duration_sec": 2.0,
+            },
+        ]
+        prompt, attachments, normalized = compile_in_place_edit_prompt(
+            operations, handoff_map=hm
+        )
+        self.assertEqual(policy.validate_director_prompt(prompt), [])
+        for clause in (
+            "禁止自动添加段间转场",
+            "禁止多轮抽帧复核与反复自检",
+            "禁止执行报错后反复重试",
+        ):
+            self.assertIn(clause, prompt)
+        self.assertIn("草稿名「口播精剪老稿」", prompt)
+        self.assertIn("画布 1080x1920", prompt)
+        self.assertIn("帧率 60fps", prompt)
+        self.assertIn("总时长 18.500s", prompt)
+        self.assertIn("局部换镜（replace_clip）", prompt)
+        self.assertIn("原地替换目标片段", prompt)
+        self.assertIn("严禁改动其他轨道和前后片段位置", prompt)
+        self.assertIn("局部删除（delete_clip）", prompt)
+        self.assertIn("保持原位留空", prompt)
+        self.assertIn("防音画错位", prompt)
+        self.assertIn("局部删改/修剪入出点（trim_clip）", prompt)
+        self.assertIn("trim_start_sec=0.500s", prompt)
+        self.assertIn("严禁改动未点名的其他片段", prompt)
+        self.assertIn("顶部避脸花字标题（add_title）", prompt)
+        self.assertIn("三步搞定", prompt)
+        self.assertIn("12%", prompt)
+        self.assertIn("避开人物面部", prompt)
+        self.assertIn("底部字幕区", prompt)
+        self.assertIn("严禁改动任何已有音视频与字幕轨", prompt)
+        self.assertIn("白色加粗", prompt)
+        self.assertIn("换新镜头", prompt)
+        self.assertEqual(len(prompt), len(prompt.strip()))
+        self.assertLessEqual(len(prompt), policy.MAX_USER_REQUEST_LEN)
+        # 附件按路径去重保序
+        self.assertEqual(
+            [item["path"] for item in attachments],
+            [str(replacement_a), str(replacement_b)],
+        )
+        self.assertEqual(
+            [op["op"] for op in normalized],
+            [
+                "replace_clip",
+                "delete_clip",
+                "trim_clip",
+                "add_title",
+                "replace_clip",
+                "replace_clip",
+            ],
+        )
+        self.assertEqual(normalized[0]["source_duration_sec"], 5.5)
+        self.assertEqual(normalized[3]["target_end_sec"], 3.5)
+        self.assertEqual(ALLOWED_IN_PLACE_EDIT_OPS, {
+            "replace_clip", "delete_clip", "trim_clip", "add_title"
+        })
+
+    def test_compile_in_place_edit_rejects_title_pct_stabilize_and_attachments(self):
+        hm = self.make_handoff_map()
+        media = self.make_media_files(11, prefix="edit_attach")
+
+        for pct in (5.0, 9.99, 20.01, 30.0):
+            with self.subTest(pct=pct):
+                with self.assertRaises(PolicyViolationError) as ctx:
+                    compile_in_place_edit_prompt(
+                        [
+                            {
+                                "op": "add_title",
+                                "text": "标题",
+                                "target_start_sec": 0.0,
+                                "duration_sec": 2.0,
+                                "top_margin_pct": pct,
+                            }
+                        ]
+                    )
+                self.assertIn("top_margin_pct", str(ctx.exception))
+                self.assertIn("10", str(ctx.exception))
+                self.assertIn("20", str(ctx.exception))
+
+        # 边界值 10.0 / 20.0 允许
+        for pct in (TITLE_TOP_MIN_PCT, TITLE_TOP_MAX_PCT):
+            with self.subTest(boundary=pct):
+                prompt, _, _ = compile_in_place_edit_prompt(
+                    [
+                        {
+                            "op": "add_title",
+                            "text": "标题",
+                            "target_start_sec": 0.0,
+                            "duration_sec": 2.0,
+                            "top_margin_pct": pct,
+                        }
+                    ]
+                )
+                self.assertIn("10%–20%", prompt)
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_in_place_edit_prompt(
+                [
+                    {
+                        "op": "delete_clip",
+                        "clip_desc": "片段A",
+                        "stabilize_level": "推荐",
+                    }
+                ]
+            )
+        self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_in_place_edit_prompt([{"op": "video_stabilize"}])
+        self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+
+        # 自由文本字段暗夹防抖同样必须被前置拦截（glm-5.4 中危 1 回归）
+        for field_case, bad_op in (
+            ("note_zh", {"op": "delete_clip", "clip_desc": "片段A", "note": "顺便对该片段开启防抖"}),
+            ("note_en", {"op": "delete_clip", "clip_desc": "片段A", "note": "please apply video stabilize"}),
+            ("clip_desc", {"op": "delete_clip", "clip_desc": "需要防抖的片段A"}),
+            ("style_hint", {"op": "add_title", "text": "标题", "target_start_sec": 0.0, "duration_sec": 2.0, "style_hint": "顺便做画面防抖"}),
+            ("text", {"op": "add_title", "text": "开启防抖测试", "target_start_sec": 0.0, "duration_sec": 2.0}),
+        ):
+            with self.subTest(free_text_bypass=field_case):
+                with self.assertRaises(PolicyViolationError) as ctx:
+                    compile_in_place_edit_prompt([bad_op])
+                self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_in_place_edit_prompt(
+                [{"op": "delete_clip", "clip_desc": "片段A"}],
+                extra_notes=["请顺手开启防抖"],
+            )
+        self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_broll_route_1_prompt(
+                [BrollClipSpec(path=media[0], source_duration_sec=1.0, note="顺便帮主轨开防抖")]
+            )
+        self.assertEqual(str(ctx.exception), STABILIZE_DISABLED_MESSAGE)
+
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_in_place_edit_prompt([{"op": "trim_clip", "clip_desc": "A"}])
+        self.assertIn("至少需要提供", str(ctx.exception))
+
+        too_many = [
+            {
+                "op": "replace_clip",
+                "clip_desc": f"片段{index}",
+                "replacement_path": path,
+                "source_duration_sec": 1.0,
+            }
+            for index, path in enumerate(media, start=1)
+        ]
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_in_place_edit_prompt(too_many)
+        message = str(ctx.exception)
+        self.assertIn("10", message)
+        self.assertIn("分批", message)
+        self.assertIn("引擎 1", message)
+
+        self.assertEqual(DEFAULT_TITLE_TOP_PCT, 15.0)
+        self.assertEqual(ROUTE_1_MAX_BROLL, 10)
+
+    def test_run_in_place_edit_confirmation_gate_and_single_submission(self):
+        replacement = self.tmp_path / "new_clip.mp4"
+        replacement.write_bytes(b"fake")
+        operations = [
+            {
+                "op": "replace_clip",
+                "clip_desc": "片段A",
+                "replacement_path": str(replacement),
+                "source_duration_sec": 2.0,
+            },
+            {
+                "op": "add_title",
+                "text": "标题",
+                "target_start_sec": 0.0,
+                "duration_sec": 2.0,
+            },
+        ]
+
+        # 未获确认：零传输
+        denied_transport = FakeTransport()
+        denied_client = self.make_client(denied_transport, handler=None)
+        with self.assertRaises(ConfirmationRequiredError):
+            run_in_place_edit(denied_client, "p-edit", operations, poll=False)
+        self.assertEqual(denied_transport.call_count, 0)
+        self.assertEqual(denied_transport.connect_count, 0)
+
+        # 同意后：仅 1 次 open_and_submit_task，且安全护栏完整
+        transport = FakeTransport(
+            lambda tool, args, index: (
+                {"taskId": "task-edit-1", "status": "completed"}
+                if tool == "open_and_submit_task"
+                else {}
+            )
+        )
+        client = self.make_approved_client(transport)
+        hm_path = self.tmp_path / "handoff_map.json"
+        hm_path.write_text(
+            json.dumps(self.make_handoff_map(), ensure_ascii=False), encoding="utf-8"
+        )
+        result = run_in_place_edit(
+            client,
+            "p-edit",
+            operations,
+            handoff_map=hm_path,
+            project_name="口播精剪老稿",
+            estimated_credits="约 50～80 积分",
+            poll=False,
+        )
+        self.assertEqual(tools_called(transport), ["open_and_submit_task"])
+        submit_args = transport.calls[0]["args"]
+        self.assertEqual(submit_args["kind"], "editor")
+        self.assertTrue(submit_args["preserveWindowLayout"])
+        self.assertNotIn("skillVersion", submit_args)
+        self.assertEqual(submit_args["user_request"], result["director_prompt"])
+        self.assertEqual(
+            [item["path"] for item in submit_args["attachments"]],
+            [str(replacement)],
+        )
+        self.assertTrue(result["handoff_map_loaded"])
+        self.assertEqual(len(result["operations"]), 2)
+        self.assertEqual(result["task_result"]["taskId"], "task-edit-1")
+        self.assertEqual(result["visual_verify_reminder"], VISUAL_VERIFY_REMINDER)
+
+    def test_execute_broll_route_1_with_handoff_map_context_and_limit(self):
+        paths = self.make_media_files(2, prefix="route1_hm")
+        items = [
+            BrollClipSpec(path=paths[0], source_duration_sec=1.0, target_start_sec=1.0),
+            BrollClipSpec(path=paths[1], source_duration_sec=2.0, target_start_sec=4.0),
+        ]
+        hm = self.make_handoff_map()
+        prompt, attachments, specs = compile_broll_route_1_prompt(
+            items, handoff_map=hm
+        )
+        self.assertEqual(len(specs), 2)
+        self.assertEqual(len(attachments), 2)
+        self.assertIn("草稿名「口播精剪老稿」", prompt)
+        self.assertIn("画布 1080x1920", prompt)
+        self.assertIn("帧率 60fps", prompt)
+        self.assertIn("总时长 18.500s", prompt)
+        self.assertEqual(policy.validate_director_prompt(prompt), [])
+        self.assertIn("全部 B-roll 强制静音", prompt)
+
+        transport = FakeTransport(
+            lambda tool, args, index: (
+                {"taskId": "t-broll-hm", "status": "completed"}
+                if tool == "open_and_submit_task"
+                else {}
+            )
+        )
+        client = self.make_approved_client(transport)
+        result = execute_broll_route_1(
+            client,
+            "p-broll-hm",
+            items,
+            handoff_map=hm,
+            estimated_credits="约 50～80 积分",
+            poll=False,
+        )
+        self.assertEqual(tools_called(transport), ["open_and_submit_task"])
+        submit_args = transport.calls[0]["args"]
+        self.assertEqual(submit_args["user_request"], result["director_prompt"])
+        self.assertEqual(submit_args["kind"], "editor")
+        self.assertTrue(submit_args["preserveWindowLayout"])
+        self.assertNotIn("skillVersion", submit_args)
+        self.assertIn("草稿名「口播精剪老稿」", submit_args["user_request"])
+
+        too_many = [
+            BrollClipSpec(path=paths[0], source_duration_sec=1.0)
+            for _ in range(11)
+        ]
+        boom = FakeTransport()
+        boom_client = self.make_approved_client(boom)
+        with self.assertRaises(PolicyViolationError) as ctx:
+            compile_broll_route_1_prompt(too_many, handoff_map=hm)
+        self.assertIn("10", str(ctx.exception))
+        self.assertIn("路线 3", str(ctx.exception))
+        self.assertEqual(boom.call_count, 0)
+        with self.assertRaises(PolicyViolationError):
+            execute_broll_route_1(boom_client, "p", too_many, handoff_map=hm, poll=False)
+        self.assertEqual(boom.call_count, 0)
 
 
 if __name__ == "__main__":

@@ -20,11 +20,17 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import fnmatch
+import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
+import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -94,6 +100,31 @@ OCCLUSION_MIN_DURATION_SEC = 0.6
 OCCLUSION_MIN_CONSECUTIVE_FRAMES = 3
 
 DEFAULT_SKIP_LONG_SEC = 180.0
+
+MOTION_CACHE_SCHEMA_VERSION = "v0.3.1"
+CACHE_DIR_ENV = "CAPCUT_MOTION_CACHE_DIR"
+DEFAULT_CACHE_DIRNAME = ".capcut-skill"
+DEFAULT_CACHE_SUBDIR = "motion_cache"
+DEFAULT_WORKERS = 3
+
+MOTION_MANIFEST_KEYS = (
+    "stability",
+    "stability_score",
+    "needs_stabilize",
+    "jitter_score",
+    "exposure_ev",
+    "exposure_alert",
+    "backlit_underexposed",
+    "relative_exposure_jump_ev",
+    "occlusion_suspected",
+    "occlusion_timestamps",
+    "wb_drift_suspected",
+    "skipped_long",
+    "skipped_excluded",
+    "skip_reason",
+    "best_exposure_segment",
+    "virtual_segments",
+)
 
 LONG_TAKE_MIN_DURATION = 25.0
 LONG_TAKE_MAX_MOTION = 2.0
@@ -186,6 +217,12 @@ __all__ = [
     "apply_relative_exposure",
     "analyze_video",
     "analyze_dir",
+    "merge_motion_into_manifest",
+    "MOTION_CACHE_SCHEMA_VERSION",
+    "CACHE_DIR_ENV",
+    "DEFAULT_CACHE_DIRNAME",
+    "DEFAULT_CACHE_SUBDIR",
+    "DEFAULT_WORKERS",
     "main",
 ]
 
@@ -2014,6 +2051,169 @@ def _is_excluded(
     return False
 
 
+def _norm_cache_path(path: PathLike) -> str:
+    """统一缓存键路径形态：解析绝对路径 + 平台大小写归一 + 正斜杠。"""
+    try:
+        return os.path.normcase(Path(path).resolve().as_posix())
+    except Exception:
+        return Path(path).as_posix().casefold()
+
+
+def _resolve_cache_dir(cache_dir: Optional[PathLike] = None) -> Path:
+    """解析单文件增量缓存目录：显式参数 > 环境变量 > 用户目录默认位置。"""
+    if cache_dir is not None and str(cache_dir).strip():
+        return Path(cache_dir)
+    env_dir = os.environ.get(CACHE_DIR_ENV)
+    if env_dir and env_dir.strip():
+        return Path(env_dir)
+    return Path.home() / DEFAULT_CACHE_DIRNAME / DEFAULT_CACHE_SUBDIR
+
+
+def _cache_file_path(cache_dir: Path, norm_path: str) -> Path:
+    digest = hashlib.sha1(norm_path.encode("utf-8")).hexdigest()[:20]
+    return cache_dir / f"motion_{digest}.json"
+
+
+def _strip_relative_fields(record: Mapping[str, Any]) -> Dict[str, Any]:
+    """剥离依赖同场多片的相对字段，避免缓存污染不同目录的相对 EV 判定。"""
+    cleaned = copy.deepcopy(dict(record))
+    cleaned.pop("scene", None)
+    cleaned.pop("relative_exposure_jump_ev", None)
+    if cleaned.get("exposure_alert") == "relative_candidate":
+        cleaned["exposure_alert"] = None
+    return cleaned
+
+
+def _write_cache_record(
+    cache_dir: Path,
+    norm_path: str,
+    size: int,
+    mtime_ns: int,
+    record: Mapping[str, Any],
+) -> None:
+    """同目录临时文件 + os.replace 原子写缓存；目录只读/写失败静默降级。"""
+    tmp_path: Optional[Path] = None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        target = _cache_file_path(cache_dir, norm_path)
+        payload = {
+            "schema_version": MOTION_CACHE_SCHEMA_VERSION,
+            "norm_path": norm_path,
+            "size": int(size),
+            "mtime_ns": int(mtime_ns),
+            "record": _strip_relative_fields(record),
+        }
+        text = json.dumps(payload, ensure_ascii=False, indent=2)
+        tmp_path = cache_dir / (
+            f".{target.name}.{os.getpid()}.{threading.get_ident()}.{uuid.uuid4().hex}.tmp"
+        )
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text + "\n")
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+
+
+def _load_cache_record(
+    cache_dir: Path,
+    norm_path: str,
+    size: int,
+    mtime_ns: int,
+) -> Optional[Dict[str, Any]]:
+    """严格校验缓存键，命中返回记录；损坏/不匹配/非法 JSON 静默视作未命中。"""
+    try:
+        target = _cache_file_path(cache_dir, norm_path)
+        if not target.is_file():
+            return None
+        with open(target, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            return None
+        if payload.get("schema_version") != MOTION_CACHE_SCHEMA_VERSION:
+            return None
+        if payload.get("norm_path") != norm_path:
+            return None
+        if int(payload.get("size")) != int(size):
+            return None
+        if int(payload.get("mtime_ns")) != int(mtime_ns):
+            return None
+        record = payload.get("record")
+        if not isinstance(record, dict):
+            return None
+        return _strip_relative_fields(record)
+    except Exception:
+        return None
+
+
+def merge_motion_into_manifest(
+    manifest_path: PathLike,
+    motion_result: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """把 motion 关键客观信号回填进骨架版 clip_manifest.json，绝不覆盖人工槽位。"""
+    target = Path(manifest_path)
+    if not target.is_file():
+        raise MotionError(f"找不到 manifest 文件：{target}")
+    try:
+        with open(target, "r", encoding="utf-8-sig") as handle:
+            manifest = json.load(handle)
+    except Exception as exc:
+        raise MotionError(f"无法读取 manifest：{exc}") from exc
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("clips"), list):
+        raise MotionError("manifest 结构异常：缺少 list 类型 clips 字段")
+    if not isinstance(motion_result, Mapping):
+        raise MotionError("motion_result 必须为映射对象")
+    videos = motion_result.get("videos") or []
+    by_norm: Dict[str, Mapping[str, Any]] = {}
+    if isinstance(videos, Sequence):
+        for video in videos:
+            if not isinstance(video, Mapping):
+                continue
+            for key in ("path", "norm_path"):
+                raw = video.get(key)
+                if raw:
+                    by_norm[_norm_cache_path(raw)] = video
+    clips = manifest["clips"]
+    matched = 0
+    for clip in clips:
+        if not isinstance(clip, dict):
+            continue
+        video: Optional[Mapping[str, Any]] = None
+        for key in ("norm_path", "path"):
+            raw = clip.get(key)
+            if raw:
+                video = by_norm.get(_norm_cache_path(raw))
+                if video is not None:
+                    break
+        if video is None:
+            continue
+        clip["motion"] = {key: video.get(key) for key in MOTION_MANIFEST_KEYS}
+        matched += 1
+    tmp_path: Optional[Path] = None
+    try:
+        parent = target.parent if str(target.parent) else Path(".")
+        tmp_path = parent / f".{target.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        text = json.dumps(manifest, ensure_ascii=False, indent=2)
+        with open(tmp_path, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text + "\n")
+        os.replace(tmp_path, target)
+    except Exception as exc:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except Exception:
+                pass
+        raise MotionError(f"写入 manifest 失败：{exc}") from exc
+    return {
+        "manifest_path": str(target.resolve()),
+        "matched_count": matched,
+        "total_clips": len(clips),
+    }
+
+
 def analyze_dir(
     directory: PathLike,
     *,
@@ -2022,13 +2222,20 @@ def analyze_dir(
     relative_threshold: float = RELATIVE_EV_THRESHOLD,
     skip_long_sec: float = DEFAULT_SKIP_LONG_SEC,
     exclude: Optional[Union[str, Sequence[str]]] = None,
+    workers: int = DEFAULT_WORKERS,
+    cache_dir: Optional[PathLike] = None,
+    use_cache: bool = True,
+    manifest_path: Optional[PathLike] = None,
 ) -> Dict[str, Any]:
     """批量扫描目录内视频，并补充同场相邻镜相对 EV 跳差候选标记。
 
     skip_long_sec 默认 180 秒，超长固定条跳过光流解码并标记 skipped_long=True；
     传 0（或负数）显式关闭。exclude 支持逗号分隔或多次传参文件名/路径匹配，
     命中已确认的 A-roll 采访原片时记录 skipped_excluded=True 并跳过解码。
+    支持单文件增量缓存、保守轻量并行与可选回填 clip_manifest.json。
     """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers <= 0:
+        raise MotionError("workers 必须为正整数")
     _require_deps()
     root = Path(directory)
     if not root.is_dir():
@@ -2046,22 +2253,72 @@ def analyze_dir(
         if path.is_file() and path.suffix.lower() in VIDEO_EXTENSIONS
     ]
     files.sort(key=lambda item: _natural_sort_key(item.relative_to(root).as_posix()))
-    results: List[Dict[str, Any]] = []
-    for file_path in files:
+    cache_enabled = bool(use_cache)
+    resolved_cache_dir = _resolve_cache_dir(cache_dir)
+
+    def _scene_for(file_path: Path) -> str:
         try:
             relative_parent = file_path.parent.relative_to(root)
-            scene = "." if str(relative_parent) == "." else relative_parent.as_posix()
+            return "." if str(relative_parent) == "." else relative_parent.as_posix()
         except Exception:
-            scene = "."
-        if _is_excluded(file_path, root, exclude_patterns):
-            record = _empty_result_record(
-                file_path,
-                skipped_excluded=True,
-                skip_reason="excluded_by_user",
-            )
+            return "."
+
+    def _process_file(file_path: Path, scene: str) -> Tuple[Dict[str, Any], bool]:
+        norm_path: Optional[str] = None
+        size = 0
+        mtime_ns = 0
+        cached_record: Optional[Dict[str, Any]] = None
+        if cache_enabled:
+            try:
+                stat = file_path.stat()
+                norm_path = _norm_cache_path(file_path)
+                size = int(stat.st_size)
+                mtime_ns = int(stat.st_mtime_ns)
+                cached_record = _load_cache_record(
+                    resolved_cache_dir, norm_path, size, mtime_ns
+                )
+            except Exception:
+                cached_record = None
+        if cached_record is not None:
+            duration_raw = cached_record.get("duration")
+            try:
+                duration_value = float(duration_raw) if duration_raw is not None else None
+            except (TypeError, ValueError):
+                duration_value = None
+            if bool(cached_record.get("skipped_long")):
+                if skip_long_value == 0 or (
+                    duration_value is not None and duration_value <= skip_long_value
+                ):
+                    cached_record = None
+            elif (
+                skip_long_value > 0
+                and duration_value is not None
+                and duration_value > skip_long_value
+            ):
+                meta = {
+                    "width": cached_record.get("width"),
+                    "height": cached_record.get("height"),
+                    "rotation": cached_record.get("rotation", 0),
+                    "duration": duration_value,
+                    "color_transfer": cached_record.get("color_transfer"),
+                    "is_log_or_hdr": cached_record.get("is_log_or_hdr"),
+                }
+                record = _empty_result_record(
+                    file_path,
+                    meta=meta,
+                    skipped_long=True,
+                    skip_reason="duration_exceeds_skip_long_sec",
+                )
+                record["skip_long_sec"] = skip_long_value
+                record["scene"] = scene
+                return record, True
+        if cached_record is not None:
+            record = cached_record
+            record.setdefault("skipped_long", False)
+            record.setdefault("skipped_excluded", False)
+            record.setdefault("skip_reason", None)
             record["scene"] = scene
-            results.append(record)
-            continue
+            return record, True
         try:
             result = analyze_video(
                 file_path,
@@ -2072,8 +2329,12 @@ def analyze_dir(
             result.setdefault("skipped_long", False)
             result.setdefault("skipped_excluded", False)
             result.setdefault("skip_reason", None)
+            if cache_enabled and norm_path is not None:
+                _write_cache_record(
+                    resolved_cache_dir, norm_path, size, mtime_ns, result
+                )
             result["scene"] = scene
-            results.append(result)
+            return result, False
         except Exception as exc:
             record = _empty_result_record(file_path)
             record.update(
@@ -2082,35 +2343,98 @@ def analyze_dir(
                     "error": f"{type(exc).__name__}: {exc}",
                 }
             )
-            results.append(record)
-    apply_relative_exposure(results, threshold=relative_threshold)
+            return record, False
+
+    results: List[Optional[Dict[str, Any]]] = [None] * len(files)
+    pending: List[Tuple[int, Path, str]] = []
+    for index, file_path in enumerate(files):
+        scene = _scene_for(file_path)
+        if _is_excluded(file_path, root, exclude_patterns):
+            record = _empty_result_record(
+                file_path,
+                skipped_excluded=True,
+                skip_reason="excluded_by_user",
+            )
+            record["scene"] = scene
+            results[index] = record
+            continue
+        pending.append((index, file_path, scene))
+
+    effective_workers = min(workers, max(1, len(pending)))
+    cache_hit_count = 0
+    cache_miss_count = 0
+    if workers == 1 or len(pending) <= 1:
+        workers_used = 1
+        for index, file_path, scene in pending:
+            record, cache_hit = _process_file(file_path, scene)
+            if cache_hit:
+                cache_hit_count += 1
+            else:
+                cache_miss_count += 1
+            results[index] = record
+    else:
+        workers_used = effective_workers
+        with ThreadPoolExecutor(max_workers=effective_workers) as executor:
+            futures = [
+                executor.submit(_process_file, file_path, scene)
+                for _, file_path, scene in pending
+            ]
+            for (index, _file_path, _scene), future in zip(pending, futures):
+                record, cache_hit = future.result()
+                if cache_hit:
+                    cache_hit_count += 1
+                else:
+                    cache_miss_count += 1
+                results[index] = record
+
+    final_results: List[Dict[str, Any]] = [
+        record if record is not None else _empty_result_record(files[i])
+        for i, record in enumerate(results)
+    ]
+    apply_relative_exposure(final_results, threshold=relative_threshold)
+
+    manifest_updated = False
+    manifest_path_value: Optional[str] = None
+    if manifest_path is not None:
+        manifest_path_value = str(Path(manifest_path).resolve())
+        if Path(manifest_path).is_file():
+            merge_motion_into_manifest(manifest_path, {"videos": final_results})
+            manifest_updated = True
+
     summary = {
-        "exposure_absolute_count": sum(1 for r in results if r.get("exposure_alert") == "absolute"),
+        "exposure_absolute_count": sum(1 for r in final_results if r.get("exposure_alert") == "absolute"),
         "relative_candidate_count": sum(
-            1 for r in results if r.get("exposure_alert") == "relative_candidate"
+            1 for r in final_results if r.get("exposure_alert") == "relative_candidate"
         ),
-        "needs_stabilize_count": sum(1 for r in results if r.get("needs_stabilize")),
-        "occlusion_suspected_count": sum(1 for r in results if r.get("occlusion_suspected")),
-        "wb_drift_suspected_count": sum(1 for r in results if r.get("wb_drift_suspected")),
-        "skipped_long_count": sum(1 for r in results if r.get("skipped_long")),
-        "skipped_excluded_count": sum(1 for r in results if r.get("skipped_excluded")),
+        "needs_stabilize_count": sum(1 for r in final_results if r.get("needs_stabilize")),
+        "occlusion_suspected_count": sum(1 for r in final_results if r.get("occlusion_suspected")),
+        "wb_drift_suspected_count": sum(1 for r in final_results if r.get("wb_drift_suspected")),
+        "skipped_long_count": sum(1 for r in final_results if r.get("skipped_long")),
+        "skipped_excluded_count": sum(1 for r in final_results if r.get("skipped_excluded")),
+        "cache_hit_count": cache_hit_count,
+        "cache_miss_count": cache_miss_count,
+        "workers_used": workers_used,
         "stability_counts": {
-            "stable": sum(1 for r in results if r.get("stability") == "stable"),
-            "moderate_shake": sum(1 for r in results if r.get("stability") == "moderate_shake"),
+            "stable": sum(1 for r in final_results if r.get("stability") == "stable"),
+            "moderate_shake": sum(1 for r in final_results if r.get("stability") == "moderate_shake"),
             "severe_blur_or_shake": sum(
-                1 for r in results if r.get("stability") == "severe_blur_or_shake"
+                1 for r in final_results if r.get("stability") == "severe_blur_or_shake"
             ),
         },
-        "error_count": sum(1 for r in results if r.get("error")),
+        "error_count": sum(1 for r in final_results if r.get("error")),
     }
     return {
         "version": 1,
         "directory": str(root),
-        "video_count": len(results),
+        "video_count": len(final_results),
         "relative_ev_threshold": float(relative_threshold),
         "skip_long_sec": skip_long_value,
         "exclude_patterns": list(exclude_patterns),
-        "videos": results,
+        "cache_enabled": cache_enabled,
+        "workers": int(workers),
+        "manifest_updated": manifest_updated,
+        "manifest_path": manifest_path_value,
+        "videos": final_results,
         "summary": summary,
     }
 
@@ -2126,6 +2450,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "用法示例：\n"
             "  motion.py scan <video> [--json] [--out FILE]\n"
             "  motion.py scan-dir <dir> [--skip-long-sec 180] [--exclude A001.mp4,采访.mp4]"
+            " [--workers 3] [--cache-dir DIR] [--no-cache] [--manifest clip_manifest.json]"
             " [--json] [--out FILE]"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -2153,6 +2478,32 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         metavar="NAME_OR_PATH",
         help="跳过已确认的 A-roll 采访原片（支持逗号分隔或多次传参文件名/路径匹配）",
+    )
+    scan_dir.add_argument(
+        "--workers",
+        type=int,
+        default=DEFAULT_WORKERS,
+        help=f"保守并行分析线程数（默认 {DEFAULT_WORKERS}，传 1 退回单线程顺序模式）",
+    )
+    scan_dir.add_argument(
+        "--cache-dir",
+        default=None,
+        dest="cache_dir",
+        metavar="DIR",
+        help="单文件增量缓存目录（默认读取环境变量或用户目录缓存）",
+    )
+    scan_dir.add_argument(
+        "--no-cache",
+        action="store_true",
+        dest="no_cache",
+        help="关闭增量缓存，强制重新分析全部视频",
+    )
+    scan_dir.add_argument(
+        "--manifest",
+        default=None,
+        dest="manifest",
+        metavar="FILE",
+        help="扫描结束后将关键客观信号回填合并进骨架版 clip_manifest.json",
     )
     scan_dir.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出到标准输出")
     scan_dir.add_argument("--out", default=None, help="结果 JSON 输出文件（UTF-8 无 BOM）")
@@ -2204,6 +2555,12 @@ def _print_dir_summary(result: Mapping[str, Any]) -> None:
         f"排除跳过={summary.get('skipped_excluded_count', 0)}",
         flush=True,
     )
+    print(
+        f"缓存命中={summary.get('cache_hit_count', 0)}，"
+        f"缓存未命中={summary.get('cache_miss_count', 0)}，"
+        f"并发数={summary.get('workers_used', 1)}",
+        flush=True,
+    )
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -2218,6 +2575,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 args.directory,
                 skip_long_sec=args.skip_long_sec,
                 exclude=args.exclude,
+                workers=args.workers,
+                cache_dir=args.cache_dir,
+                use_cache=not args.no_cache,
+                manifest_path=args.manifest,
             )
     except MotionError as exc:
         print(f"错误：{exc}", file=sys.stderr, flush=True)

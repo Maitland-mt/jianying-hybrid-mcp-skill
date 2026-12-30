@@ -20,6 +20,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -912,7 +913,7 @@ class RelativeExposureAndCliTests(unittest.TestCase):
                 }
 
             with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
-                result = motion.analyze_dir(root)
+                result = motion.analyze_dir(root, use_cache=False)
         self.assertEqual(result["video_count"], 3)
         videos = result["videos"]
         self.assertEqual(videos[0]["exposure_alert"], "relative_candidate")
@@ -959,6 +960,7 @@ class RelativeExposureAndCliTests(unittest.TestCase):
                 result = motion.analyze_dir(
                     root,
                     exclude=["A-roll_interview.mp4,not-exist.mp4", "sub/clip2.mp4"],
+                    use_cache=False,
                 )
         names_called = {name for name, _ in calls}
         self.assertIn("clip1.mp4", names_called)
@@ -996,8 +998,8 @@ class RelativeExposureAndCliTests(unittest.TestCase):
                 }
 
             with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
-                default_result = motion.analyze_dir(root)
-                motion.analyze_dir(root, skip_long_sec=0)
+                default_result = motion.analyze_dir(root, use_cache=False)
+                motion.analyze_dir(root, skip_long_sec=0, use_cache=False)
         self.assertEqual(captured[0]["skip_long_sec"], 180.0)
         self.assertIsNone(captured[1]["skip_long_sec"])
         self.assertEqual(default_result["skip_long_sec"], 180.0)
@@ -1184,6 +1186,436 @@ class RelativeExposureAndCliTests(unittest.TestCase):
             raw_dir = dir_out.read_bytes()
             self.assertFalse(raw_dir.startswith(b"\xef\xbb\xbf"))
             self.assertEqual(json.loads(raw_dir.decode("utf-8"))["video_count"], 1)
+
+
+class CacheParallelManifestTests(unittest.TestCase):
+    @staticmethod
+    def _fake_record(path, ev=0.0, **overrides):
+        record = {
+            "path": str(path),
+            "duration": 2.0,
+            "width": 256,
+            "height": 144,
+            "rotation": 0,
+            "color_transfer": "bt709",
+            "is_log_or_hdr": False,
+            "exposure_ev": ev,
+            "exposure_alert": None,
+            "backlit_underexposed": False,
+            "occlusion_suspected": False,
+            "occlusion_timestamps": [],
+            "wb_drift_suspected": False,
+            "skipped_long": False,
+            "skipped_excluded": False,
+            "skip_reason": None,
+            "best_exposure_segment": {
+                "start_sec": 0.0,
+                "end_sec": 2.0,
+                "phase_type": "static",
+                "exposure_ev": ev,
+                "exposure_rank": 1,
+            },
+            "virtual_segments": [
+                {"phase_type": "static", "start_sec": 0.0, "end_sec": 2.0}
+            ],
+            "stability": "stable",
+            "stability_score": 95.0,
+            "needs_stabilize": False,
+            "jitter_score": 0.1,
+        }
+        record.update(overrides)
+        return record
+
+    def test_cache_miss_then_hit_skips_analyze_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "clip1.mp4").write_bytes(b"video-1")
+            cache_dir = Path(tmp) / "cache"
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(str(path))
+                return self._fake_record(path)
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                first = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                second = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(first["summary"]["cache_miss_count"], 1)
+            self.assertEqual(first["summary"]["cache_hit_count"], 0)
+            self.assertEqual(second["summary"]["cache_miss_count"], 0)
+            self.assertEqual(second["summary"]["cache_hit_count"], 1)
+            self.assertTrue(second["cache_enabled"])
+            self.assertEqual(second["workers"], 1)
+            self.assertFalse(second["manifest_updated"])
+            self.assertIsNone(second["manifest_path"])
+            self.assertEqual(second["videos"][0]["stability"], "stable")
+            self.assertAlmostEqual(second["videos"][0]["exposure_ev"], 0.0)
+            cache_files = list(cache_dir.glob("motion_*.json"))
+            self.assertEqual(len(cache_files), 1)
+            payload = json.loads(cache_files[0].read_text(encoding="utf-8"))
+            self.assertEqual(payload["schema_version"], motion.MOTION_CACHE_SCHEMA_VERSION)
+            self.assertEqual(payload["norm_path"], motion._norm_cache_path(root / "clip1.mp4"))
+            self.assertEqual(payload["size"], (root / "clip1.mp4").stat().st_size)
+            self.assertEqual(payload["mtime_ns"], (root / "clip1.mp4").stat().st_mtime_ns)
+
+    def test_cache_invalidates_on_size_mtime_and_schema_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            clip = root / "clip1.mp4"
+            clip.write_bytes(b"video-1")
+            cache_dir = Path(tmp) / "cache"
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(str(path))
+                return self._fake_record(path)
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                hit = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                self.assertEqual(hit["summary"]["cache_hit_count"], 1)
+                self.assertEqual(len(calls), 1)
+
+                clip.write_bytes(b"video-1-longer")
+                size_changed = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                self.assertEqual(size_changed["summary"]["cache_miss_count"], 1)
+                self.assertEqual(len(calls), 2)
+
+                stat = clip.stat()
+                os.utime(clip, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+                mtime_changed = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                self.assertEqual(mtime_changed["summary"]["cache_miss_count"], 1)
+                self.assertEqual(len(calls), 3)
+
+                with mock.patch.object(
+                    motion, "MOTION_CACHE_SCHEMA_VERSION", "v0.3.2-test"
+                ):
+                    schema_changed = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                self.assertEqual(schema_changed["summary"]["cache_miss_count"], 1)
+                self.assertEqual(len(calls), 4)
+
+    def test_no_cache_forces_recompute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "clip1.mp4").write_bytes(b"video-1")
+            cache_dir = Path(tmp) / "cache"
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(str(path))
+                return self._fake_record(path)
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                first = motion.analyze_dir(
+                    root, workers=1, cache_dir=cache_dir, use_cache=False
+                )
+                second = motion.analyze_dir(
+                    root, workers=1, cache_dir=cache_dir, use_cache=False
+                )
+            self.assertEqual(len(calls), 2)
+            for result in (first, second):
+                self.assertFalse(result["cache_enabled"])
+                self.assertEqual(result["summary"]["cache_hit_count"], 0)
+                self.assertEqual(result["summary"]["cache_miss_count"], 1)
+            self.assertFalse(cache_dir.exists())
+
+    def test_relative_exposure_recomputed_after_cache_hit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "clip1.mp4").write_bytes(b"video-1")
+            (root / "clip2.mp4").write_bytes(b"video-2")
+            cache_dir = Path(tmp) / "cache"
+            ev_map = {"clip1.mp4": 0.0, "clip2.mp4": 1.0}
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(str(path))
+                return self._fake_record(path, ev=ev_map[Path(path).name])
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                first = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+                self.assertEqual(
+                    [v["exposure_alert"] for v in first["videos"]],
+                    ["relative_candidate", "relative_candidate"],
+                )
+                cache_files = list(cache_dir.glob("motion_*.json"))
+                self.assertEqual(len(cache_files), 2)
+                for cache_file in cache_files:
+                    payload = json.loads(cache_file.read_text(encoding="utf-8"))
+                    record = payload["record"]
+                    self.assertNotIn("scene", record)
+                    self.assertNotIn("relative_exposure_jump_ev", record)
+                    self.assertIsNone(record["exposure_alert"])
+
+                (root / "clip2.mp4").unlink()
+                second = motion.analyze_dir(root, workers=1, cache_dir=cache_dir)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(second["summary"]["cache_hit_count"], 1)
+            self.assertEqual(second["summary"]["cache_miss_count"], 0)
+            self.assertEqual(len(second["videos"]), 1)
+            video = second["videos"][0]
+            self.assertIsNone(video["exposure_alert"])
+            self.assertIsNone(video.get("relative_exposure_jump_ev"))
+            self.assertEqual(video["scene"], ".")
+
+    def test_cache_skip_long_rule_adjusts_without_recompute(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "long.mp4").write_bytes(b"long")
+            cache_dir = Path(tmp) / "cache"
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(kwargs.get("skip_long_sec"))
+                if kwargs.get("skip_long_sec"):
+                    return motion._empty_result_record(
+                        path,
+                        meta={
+                            "duration": 10.0,
+                            "width": 256,
+                            "height": 144,
+                            "is_log_or_hdr": False,
+                        },
+                        skipped_long=True,
+                        skip_reason="duration_exceeds_skip_long_sec",
+                    )
+                return self._fake_record(path, duration=10.0)
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                first = motion.analyze_dir(
+                    root, workers=1, cache_dir=cache_dir, skip_long_sec=5
+                )
+                self.assertTrue(first["videos"][0]["skipped_long"])
+                second = motion.analyze_dir(
+                    root, workers=1, cache_dir=cache_dir, skip_long_sec=0
+                )
+                self.assertFalse(second["videos"][0]["skipped_long"])
+                self.assertEqual(second["summary"]["cache_miss_count"], 1)
+                third = motion.analyze_dir(
+                    root, workers=1, cache_dir=cache_dir, skip_long_sec=5
+                )
+                self.assertTrue(third["videos"][0]["skipped_long"])
+                self.assertEqual(
+                    third["videos"][0]["skip_reason"], "duration_exceeds_skip_long_sec"
+                )
+                self.assertEqual(third["summary"]["cache_hit_count"], 1)
+            self.assertEqual(calls, [5, None])
+
+    def test_workers_sequential_parallel_identical_and_invalid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            ev_map = {}
+            for index in range(1, 6):
+                name = f"clip{index}.mp4"
+                (root / name).write_bytes(b"x" * index)
+                ev_map[name] = (index - 1) * 0.4
+            calls = []
+
+            def fake_analyze(path, **kwargs):
+                calls.append(str(path))
+                return self._fake_record(path, ev=ev_map[Path(path).name])
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                sequential = motion.analyze_dir(root, workers=1, use_cache=False)
+                parallel = motion.analyze_dir(root, workers=3, use_cache=False)
+            self.assertEqual(
+                [v["path"] for v in sequential["videos"]],
+                [str(root / f"clip{i}.mp4") for i in range(1, 6)],
+            )
+            self.assertEqual(
+                [v["path"] for v in sequential["videos"]],
+                [v["path"] for v in parallel["videos"]],
+            )
+            self.assertEqual(sequential["videos"], parallel["videos"])
+            self.assertEqual(sequential["summary"]["workers_used"], 1)
+            self.assertEqual(parallel["summary"]["workers_used"], 3)
+            self.assertEqual(sequential["workers"], 1)
+            self.assertEqual(parallel["workers"], 3)
+            self.assertEqual(len(calls), 10)
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                for bad in (0, -1, True, 1.5, "2"):
+                    with self.assertRaises(motion.MotionError) as ctx:
+                        motion.analyze_dir(root, workers=bad, use_cache=False)
+                    self.assertIn("workers 必须为正整数", str(ctx.exception))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "单条"
+            root.mkdir()
+            (root / "only.mp4").write_bytes(b"1")
+            with mock.patch.object(
+                motion,
+                "analyze_video",
+                side_effect=lambda path, **kwargs: self._fake_record(path),
+            ):
+                single = motion.analyze_dir(root, workers=3, use_cache=False)
+            self.assertEqual(single["summary"]["workers_used"], 1)
+
+    def test_merge_motion_into_manifest_preserves_manual_fields(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            clip1 = root / "clip1.mp4"
+            clip2 = root / "clip2.mp4"
+            clip1.write_bytes(b"1")
+            clip2.write_bytes(b"2")
+            manifest_path = Path(tmp) / "clip_manifest.json"
+            manifest = {
+                "version": 1,
+                "clips": [
+                    {
+                        "path": str(clip1),
+                        "content_summary": "海边日落",
+                        "shot_type": "空镜",
+                        "has_hero_subject": True,
+                        "decision": "keep",
+                        "decision_reason": "画面稳",
+                        "motion": {"old": 1},
+                    },
+                    {
+                        "norm_path": motion._norm_cache_path(clip2),
+                        "content_summary": "采访",
+                        "shot_type": "人物",
+                        "has_hero_subject": False,
+                        "decision": "cut",
+                        "decision_reason": "抖动",
+                    },
+                    {
+                        "path": str(Path(tmp) / "not_in_scan.mp4"),
+                        "content_summary": "未扫描",
+                        "decision": "keep",
+                    },
+                ],
+            }
+            manifest_path.write_text(
+                json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+
+            def fake_analyze(path, **kwargs):
+                return self._fake_record(
+                    path,
+                    ev=1.2,
+                    stability="moderate_shake",
+                    needs_stabilize=True,
+                )
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                result = motion.analyze_dir(
+                    root, workers=1, use_cache=False, manifest_path=manifest_path
+                )
+            self.assertTrue(result["manifest_updated"])
+            self.assertEqual(result["manifest_path"], str(manifest_path.resolve()))
+            raw = manifest_path.read_bytes()
+            self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+            updated = json.loads(raw.decode("utf-8"))
+            first, second, third = updated["clips"]
+            self.assertEqual(first["content_summary"], "海边日落")
+            self.assertEqual(first["shot_type"], "空镜")
+            self.assertTrue(first["has_hero_subject"])
+            self.assertEqual(first["decision"], "keep")
+            self.assertEqual(first["decision_reason"], "画面稳")
+            self.assertNotIn("old", first["motion"])
+            for key in (
+                "stability",
+                "stability_score",
+                "needs_stabilize",
+                "jitter_score",
+                "exposure_ev",
+                "exposure_alert",
+                "backlit_underexposed",
+                "relative_exposure_jump_ev",
+                "occlusion_suspected",
+                "occlusion_timestamps",
+                "wb_drift_suspected",
+                "skipped_long",
+                "skipped_excluded",
+                "skip_reason",
+                "best_exposure_segment",
+                "virtual_segments",
+            ):
+                self.assertIn(key, first["motion"])
+            self.assertEqual(first["motion"]["stability"], "moderate_shake")
+            self.assertTrue(first["motion"]["needs_stabilize"])
+            self.assertEqual(second["decision"], "cut")
+            self.assertFalse(second["has_hero_subject"])
+            self.assertEqual(second["content_summary"], "采访")
+            self.assertEqual(second["motion"]["stability"], "moderate_shake")
+            self.assertNotIn("motion", third)
+
+            info = motion.merge_motion_into_manifest(manifest_path, result)
+            self.assertEqual(info["matched_count"], 2)
+            self.assertEqual(info["total_clips"], 3)
+            self.assertEqual(info["manifest_path"], str(manifest_path.resolve()))
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                missing_manifest = Path(tmp) / "missing_manifest.json"
+                missing = motion.analyze_dir(
+                    root, workers=1, use_cache=False, manifest_path=missing_manifest
+                )
+            self.assertFalse(missing["manifest_updated"])
+            self.assertEqual(
+                missing["manifest_path"], str(missing_manifest.resolve())
+            )
+
+            with self.assertRaises(motion.MotionError):
+                motion.merge_motion_into_manifest(missing_manifest, result)
+            bad_manifest = Path(tmp) / "bad_manifest.json"
+            bad_manifest.write_text('{"clips": {}}', encoding="utf-8")
+            with self.assertRaises(motion.MotionError):
+                motion.merge_motion_into_manifest(bad_manifest, result)
+
+    def test_cli_scan_dir_help_lists_new_options(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit) as ctx:
+                motion.main(["scan-dir", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
+        text = output.getvalue()
+        for token in ("--workers", "--cache-dir", "--no-cache", "--manifest"):
+            self.assertIn(token, text)
+
+    def test_cli_scan_dir_forwards_cache_workers_and_manifest(self):
+        fake_dir_result = {
+            "directory": "样片",
+            "video_count": 0,
+            "summary": {},
+            "videos": [],
+        }
+        captured = {}
+
+        def fake_analyze_dir(directory, **kwargs):
+            captured["directory"] = directory
+            captured.update(kwargs)
+            return fake_dir_result
+
+        stdout = io.StringIO()
+        with mock.patch.object(motion, "analyze_dir", side_effect=fake_analyze_dir):
+            with contextlib.redirect_stdout(stdout):
+                code = motion.main(
+                    [
+                        "scan-dir",
+                        "样片",
+                        "--workers",
+                        "1",
+                        "--cache-dir",
+                        "缓存目录",
+                        "--no-cache",
+                        "--manifest",
+                        "clip_manifest.json",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["workers"], 1)
+        self.assertEqual(captured["cache_dir"], "缓存目录")
+        self.assertFalse(captured["use_cache"])
+        self.assertEqual(captured["manifest_path"], "clip_manifest.json")
 
 
 if __name__ == "__main__":

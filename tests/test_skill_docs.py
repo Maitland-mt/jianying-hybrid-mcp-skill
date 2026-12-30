@@ -60,7 +60,7 @@ class TestSkillDocs(unittest.TestCase):
     def test_zero_doubao_and_legacy_handoff_remnants(self) -> None:
         for path in (SKILL_MD, EDITING_RULES_MD, SHORT_NEWS_PRESET_MD, SCENIC_PRESET_MD, DEFAULT_PRESET_MD):
             text = path.read_text(encoding="utf-8")
-            lowered = text.lower()
+            lowered = text.lower().replace("handoff_map.json", "").replace("--handoff-map", "")
             for term in FORBIDDEN_TERMS:
                 self.assertNotIn(
                     term.lower(),
@@ -220,6 +220,85 @@ class TestSkillDocs(unittest.TestCase):
                 hasattr(mcp_adapter, sym),
                 f"SKILL.md 引擎 2 示例引用了不存在的符号：{sym}",
             )
+
+    def test_v0_3_1_docs_and_version_contracts(self) -> None:
+        import json
+
+        from scripts import brain, build_bundle, mcp_adapter
+
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        skill_lines = skill_text.splitlines()
+        self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
+        for phrase in (
+            "0.3.1",
+            "cli.py snap",
+            "--fill-backup",
+            "handoff_map.json",
+            "edit",
+            "append-broll",
+            "严禁将 `cli.py validate` 与 `cli.py build` 串成同一条复合命令",
+        ):
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 v0.3.1 关键内容：{phrase!r}")
+        for line in skill_lines:
+            if "cli.py validate" in line and "cli.py build" in line:
+                self.assertNotIn("&&", line, "SKILL.md 不应将 validate 与 build 串成复合命令")
+                self.assertNotIn(";", line, "SKILL.md 不应将 validate 与 build 串成复合命令")
+
+        env_text = ENV_SETUP_MD.read_text(encoding="utf-8")
+        marker = "## 装完强制停步与换新窗口提醒"
+        self.assertIn(marker, env_text, "ENV_SETUP.md 缺少装完强制停步小节")
+        tail = env_text[env_text.find(marker):]
+        for phrase in ("立即结束本轮回复", "停止一切工具调用", "新建一个空白对话窗口"):
+            self.assertIn(phrase, tail, f"ENV_SETUP.md 末尾停步提醒缺少：{phrase!r}")
+
+        pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
+        lock = json.loads((REPO_ROOT / "package-lock.json").read_text(encoding="utf-8"))
+        self.assertEqual(pkg["version"], "0.3.1")
+        self.assertEqual(lock["version"], "0.3.1")
+        self.assertEqual(lock["packages"][""]["version"], "0.3.1")
+        self.assertEqual(pkg["dependencies"]["@capcut/jianying-mcp"], "0.8.118")
+        self.assertEqual(lock["packages"][""]["dependencies"]["@capcut/jianying-mcp"], "0.8.118")
+        locked = lock["packages"]["node_modules/@capcut/jianying-mcp"]
+        self.assertEqual(locked["version"], "0.8.118")
+        self.assertEqual(
+            locked["resolved"],
+            "https://registry.npmjs.org/@capcut/jianying-mcp/-/jianying-mcp-0.8.118.tgz",
+        )
+        self.assertEqual(
+            locked["integrity"],
+            "sha512-yn3fMB02avTXBMZdyNRVufIVzzy1O8fOwlAcXethlOu1F3vUODQ+vlgrP9jMGZJh+HlWUbsdmrNZJry7TlTfQg==",
+        )
+
+        frontmatter = skill_text.split("---", 2)[1]
+        self.assertIn("version: 0.3.1", frontmatter)
+        self.assertIn('version: "0.3.1"', frontmatter)
+        self.assertEqual(build_bundle.PROJECT_VERSION, "0.3.1")
+        self.assertEqual(brain.__version__, "0.3.1")
+        for sym in (
+            "STABILIZE_DISABLED_MESSAGE",
+            "ALLOWED_IN_PLACE_EDIT_OPS",
+            "TITLE_TOP_MIN_PCT",
+            "TITLE_TOP_MAX_PCT",
+            "DEFAULT_TITLE_TOP_PCT",
+            "load_handoff_map",
+            "resolve_handoff_segment",
+            "compile_in_place_edit_prompt",
+            "run_in_place_edit",
+            "compile_broll_route_1_prompt",
+        ):
+            self.assertTrue(hasattr(mcp_adapter, sym), f"mcp_adapter 缺少 v0.3.1 导出符号：{sym}")
+
+        for doc_name in ("README.md", "CHANGELOG.md"):
+            doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
+            self.assertIn("0.3.1", doc_text, f"{doc_name} 缺少 0.3.1 版本说明")
+            for private_ref in (
+                "TASKS.md",
+                "AGENTS.md",
+                "ARCHITECTURE.md",
+                "v0_3_1_p0_stabilize_audit.md",
+                "docs/",
+            ):
+                self.assertNotIn(private_ref, doc_text, f"{doc_name} 不应出现私有开发文件引用：{private_ref!r}")
 
     def test_director_ironclad_clauses_match_policy_verbatim(self) -> None:
         text = SKILL_MD.read_text(encoding="utf-8")

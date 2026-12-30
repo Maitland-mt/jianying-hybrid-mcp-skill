@@ -1531,5 +1531,214 @@ class TestCliEndToEnd(_MediaFixtureMixin, unittest.TestCase):
         self.assertEqual(len(video_tracks[0]["segments"][0]["extra_material_refs"]), 4)
 
 
+class TestHandoffMap(_MediaFixtureMixin, unittest.TestCase):
+    """明文交接地图 build_handoff_map 与 build_and_write_draft 自动落盘。"""
+
+    def setUp(self) -> None:
+        self.setup_fixture()
+        self.add_media(
+            "clip.mp4",
+            duration_us=5_000_000,
+            width=1080,
+            height=1920,
+            has_audio=True,
+        )
+
+    def _plan(self) -> dict[str, object]:
+        return make_plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=0,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                            name="主镜头",
+                            bucket="A",
+                            needs_stabilize=True,
+                        )
+                    ],
+                },
+                {
+                    "name": "V2_Broll",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4",
+                            source_start_us=1_000_000,
+                            source_duration_us=1_000_000,
+                            target_start_us=0,
+                            role="backup_pool",
+                            bucket="B",
+                        )
+                    ],
+                },
+            ],
+            subtitles=[
+                {
+                    "text": "字幕一",
+                    "target_start_us": 0,
+                    "target_duration_us": 1_000_000,
+                }
+            ],
+            draft_name="交接测试",
+            canvas=(1080, 1920),
+            fps=60,
+        )
+
+    def test_build_handoff_map_pure_function(self) -> None:
+        normalized, media_info = pm.validate_or_raise(
+            self._plan(), media_prober=self.prober, base_dir=self.tmp
+        )
+        draft_content, _draft_id = engine.build_draft_content(
+            normalized, media_info, "交接测试草稿"
+        )
+        handoff = engine.build_handoff_map(
+            draft_content, normalized, self.tmp
+        )
+        self.assertEqual(handoff["schema_version"], "1.0")
+        self.assertEqual(handoff["draft_name"], draft_content["name"])
+        self.assertEqual(handoff["draft_id"], draft_content["id"])
+        self.assertEqual(
+            handoff["output_dir"], self.tmp.resolve().as_posix()
+        )
+        self.assertEqual(
+            handoff["canvas"],
+            {"width": 1080, "height": 1920, "ratio": "9:16"},
+        )
+        self.assertEqual(handoff["fps"], 60.0)
+        self.assertEqual(handoff["total_duration_sec"], 1.0)
+        self.assertIsNone(handoff["export_range"])
+
+        video_tracks = handoff["video_tracks"]
+        self.assertEqual(len(video_tracks), 2)
+        self.assertEqual(video_tracks[0]["track_index"], 0)
+        self.assertEqual(video_tracks[0]["name"], "main")
+        self.assertIs(video_tracks[0]["visible"], True)
+        draft_video_tracks = [
+            t for t in draft_content["tracks"] if t["type"] == "video"
+        ]
+        draft_seg0 = draft_video_tracks[0]["segments"][0]
+        seg0 = video_tracks[0]["segments"][0]
+        self.assertEqual(seg0["segment_index"], 0)
+        self.assertEqual(seg0["segment_id"], draft_seg0["id"])
+        self.assertEqual(seg0["material_id"], draft_seg0["material_id"])
+        self.assertEqual(seg0["name"], "主镜头")
+        self.assertTrue(seg0["path"].endswith("/clip.mp4"))
+        self.assertEqual(seg0["role"], "main")
+        self.assertEqual(seg0["bucket"], "A")
+        self.assertIs(seg0["visible"], True)
+        self.assertIs(seg0["mute"], False)
+        self.assertEqual(seg0["volume"], 1.0)
+        self.assertIs(seg0["is_backup"], False)
+        self.assertEqual(seg0["source_start_sec"], 0.0)
+        self.assertEqual(seg0["source_duration_sec"], 1.0)
+        self.assertEqual(seg0["source_end_sec"], 1.0)
+        self.assertEqual(seg0["target_start_sec"], 0.0)
+        self.assertEqual(seg0["target_duration_sec"], 1.0)
+        self.assertEqual(seg0["target_end_sec"], 1.0)
+
+        seg1 = video_tracks[1]["segments"][0]
+        self.assertEqual(video_tracks[1]["track_index"], 1)
+        self.assertEqual(video_tracks[1]["name"], "V2_Broll")
+        self.assertEqual(seg1["role"], "backup_pool")
+        self.assertEqual(seg1["bucket"], "B")
+        self.assertIs(seg1["is_backup"], True)
+
+        self.assertEqual(len(handoff["backup_segments"]), 1)
+        backup = handoff["backup_segments"][0]
+        self.assertEqual(backup["track_index"], 1)
+        self.assertEqual(backup["track_name"], "V2_Broll")
+        self.assertEqual(backup["segment_index"], 0)
+        self.assertEqual(backup["segment_id"], seg1["segment_id"])
+        self.assertEqual(backup["name"], seg1["name"])
+        self.assertEqual(backup["bucket"], "B")
+        self.assertEqual(backup["target_start_sec"], 0.0)
+        self.assertEqual(backup["target_duration_sec"], 1.0)
+
+        self.assertEqual(len(handoff["subtitles"]), 1)
+        sub = handoff["subtitles"][0]
+        draft_text_tracks = [
+            t for t in draft_content["tracks"] if t["type"] == "text"
+        ]
+        self.assertEqual(
+            sub["segment_id"],
+            draft_text_tracks[0]["segments"][0]["id"],
+        )
+        self.assertEqual(sub["text"], "字幕一")
+        self.assertIs(sub["visible"], True)
+        self.assertEqual(sub["target_start_sec"], 0.0)
+        self.assertEqual(sub["target_duration_sec"], 1.0)
+        self.assertEqual(sub["target_end_sec"], 1.0)
+
+        self.assertEqual(len(handoff["pending_refinements"]), 1)
+        self.assertIn(
+            "needs_stabilize",
+            " ".join(handoff["pending_refinements"][0]["reasons"]),
+        )
+
+    def test_handoff_map_export_range_marks_backup(self) -> None:
+        plan = make_plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment("clip.mp4", 0, 1_000_000, 0),
+                        make_segment("clip.mp4", 1_000_000, 1_000_000, 1_000_000),
+                    ],
+                }
+            ],
+            draft_name="导出区间测试",
+        )
+        plan["export_range"] = {"start_us": 0, "duration_us": 1_000_000}
+        normalized, media_info = pm.validate_or_raise(
+            plan, media_prober=self.prober, base_dir=self.tmp
+        )
+        draft_content, _draft_id = engine.build_draft_content(
+            normalized, media_info, "导出区间测试草稿"
+        )
+        handoff = engine.build_handoff_map(
+            draft_content, normalized, self.tmp
+        )
+        self.assertEqual(
+            handoff["export_range"],
+            {"start_sec": 0.0, "duration_sec": 1.0, "end_sec": 1.0},
+        )
+        segs = handoff["video_tracks"][0]["segments"]
+        self.assertIs(segs[0]["is_backup"], False)
+        self.assertIs(segs[1]["is_backup"], True)
+        self.assertEqual(len(handoff["backup_segments"]), 1)
+        self.assertEqual(handoff["backup_segments"][0]["segment_index"], 1)
+
+    def test_build_and_write_draft_writes_handoff_map(self) -> None:
+        result, _parent, _root = self.build_draft(self._plan())
+        self.assertTrue(result.verified)
+        self.assertEqual(result.files, list(guards.GENERATED_FILES))
+        self.assertEqual(
+            result.handoff_map_path,
+            result.output_dir / engine.HANDOFF_MAP_FILENAME,
+        )
+        handoff_file = result.output_dir / engine.HANDOFF_MAP_FILENAME
+        self.assertTrue(handoff_file.is_file())
+        raw = handoff_file.read_bytes()
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+        self.assertNotIn(b"\r\n", raw)
+        handoff = json.loads(raw.decode("utf-8"))
+        draft = read_json_file(result.output_dir / "draft_content.json")
+        draft_video = [t for t in draft["tracks"] if t["type"] == "video"][0]
+        seg = handoff["video_tracks"][0]["segments"][0]
+        self.assertEqual(seg["segment_id"], draft_video["segments"][0]["id"])
+        self.assertEqual(
+            seg["material_id"], draft_video["segments"][0]["material_id"]
+        )
+        self.assertEqual(
+            handoff["pending_refinements"], result.pending_refinements
+        )
+        self.assertEqual(len(handoff["backup_segments"]), 1)
+        for filename in guards.GENERATED_FILES:
+            self.assertTrue((result.output_dir / filename).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()

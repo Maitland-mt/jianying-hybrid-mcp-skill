@@ -8,7 +8,7 @@
 ## 基线与执行前提
 
 - **已验证基线**：Windows；剪映专业版 `≥ 11.9.1`（实测基线 **`12.1.0.15067`**）；Python `≥ 3.10`（推荐 `3.12+`）；Node.js `≥ 18.17.0`；独立版 `FFmpeg` / `ffprobe`；精确锁 `@capcut/jianying-mcp@0.8.118`。（**macOS 暂未实测**。）
-- **执行位置与入口**：必须整仓/整夹使用（不要只拷 `skills/`），所有命令在 `SKILL.md` 所在目录（安装根目录）执行；含中文或空格的路径统一加双引号；整仓克隆用于剪辑时忽略根目录 `AGENTS.md`。
+- **执行位置与入口**：必须整仓/整夹使用（不要只拷 `skills/`），所有命令在 `SKILL.md` 所在目录（安装根目录）执行；含中文或空格的路径统一加双引号；整仓克隆用于剪辑时忽略根目录的开发期协作文档（如有）。
 
 ---
 
@@ -71,3 +71,9 @@
 - **Whisper 离线转写（按需）**：首次运行 `scripts/brain/asr.py` 需联网下载权重（默认 `HF_ENDPOINT=https://hf-mirror.com`，可改环境变量切换源），建议提前预热：`python scripts/brain/asr.py --warmup`。
 - **人脸构图参谋（按需）**：仅调用 `scripts/brain/frame.py` 时需自备 `models/yunet.onnx`（放 `<安装根目录>\models\yunet.onnx`，或通过 `--model "<路径>"` / 环境变量 `CAPCUT_YUNET_MODEL` 指定）。
 - **常见边界项**：素材在 NAS / 映射盘时请先确认盘符在线与读写权限；全链路统一 `UTF-8` 编码，Windows 深层路径建议启用 `git config core.longpaths true`；若安全软件拦截 `ffmpeg`、Python 子进程或 MCP 脚本，请按提示放行白名单。
+
+## 装完强制停步与换新窗口提醒
+
+- 当 `python scripts/env_check.py --json` 退出码为 `0` 且 `python tests/smoke_test.py` 通过（`4/4`、退出码 `0`）后，**立即结束本轮回复、停止一切工具调用**（严禁顺手扫描素材或开剪），并原样向用户输出以下固定大白话收尾提醒：
+
+> 环境已装好并通过基础自检。为避免刚才安装排查的长对话拖慢后续剪片或占满上下文，请**新建一个空白对话窗口**，再把素材文件夹路径和剪辑需求发给我即可直接开剪。

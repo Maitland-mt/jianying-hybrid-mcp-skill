@@ -502,6 +502,201 @@ def build_media_index_payload(
     return {"dir": str(root_resolved), "count": len(entries), "files": entries}
 
 
+# ---------------------------------------------------------------- clip_manifest 全量骨架
+
+CLIP_MANIFEST_SCHEMA_VERSION = "1.0"
+
+_DEVICE_PREFIX_UNDERSCORE_RE = re.compile(r"^[A-Za-z]{2,8}_")
+_DEVICE_PREFIX_LETTERS_DIGITS_RE = re.compile(r"^[A-Za-z]{1,8}(?=\d)")
+
+
+def extract_device_prefix(filename: str) -> str:
+    """从文件名提取设备/机位前缀；无法识别返回 "UNKNOWN"。"""
+    stem = Path(str(filename)).stem
+    match = _DEVICE_PREFIX_UNDERSCORE_RE.match(stem)
+    if match:
+        return match.group(0).upper()
+    match = _DEVICE_PREFIX_LETTERS_DIGITS_RE.match(stem)
+    if match:
+        return match.group(0).upper()
+    return "UNKNOWN"
+
+
+def normalize_manifest_path(path: PathLike) -> str:
+    """把路径统一转为 POSIX 字符串（仅规范分隔符，不做大小写折叠）。"""
+    return Path(path).as_posix()
+
+
+def _manifest_match_key(path: PathLike) -> str:
+    """生成 Windows 大小写/斜杠无关的规范路径匹配键。"""
+    candidate = Path(path)
+    try:
+        resolved = candidate.resolve()
+    except Exception:
+        return candidate.as_posix().casefold()
+    return os.path.normcase(resolved.as_posix())
+
+
+def _keep_nonempty_str(previous: dict[str, Any], key: str, default: str = "") -> str:
+    value = previous.get(key)
+    if isinstance(value, str) and value.strip():
+        return value
+    return default
+
+
+def build_clip_manifest_payload(
+    directory: PathLike,
+    files: Sequence[dict[str, Any]],
+    *,
+    errors: Optional[Sequence[dict[str, Any]]] = None,
+    existing_manifest: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """把探测成功与失败的素材合并为 100% 全量 clip_manifest 骨架结构。"""
+    root = Path(directory)
+    try:
+        root_resolved = root.resolve()
+    except OSError:
+        root_resolved = root
+
+    existing_map: dict[str, dict[str, Any]] = {}
+    if isinstance(existing_manifest, dict):
+        raw_clips = existing_manifest.get("clips")
+        if isinstance(raw_clips, list):
+            for item in raw_clips:
+                if not isinstance(item, dict):
+                    continue
+                key = item.get("norm_path")
+                if not isinstance(key, str) or not key:
+                    raw_path = item.get("path")
+                    if not raw_path:
+                        continue
+                    key = _manifest_match_key(raw_path)
+                existing_map[key] = item
+
+    combined: list[tuple[str, str, dict[str, Any], bool, Optional[str]]] = []
+    seen: set[str] = set()
+
+    def _add(record: dict[str, Any], probe_ok: bool, probe_error: Optional[str]) -> None:
+        raw_path = str(record.get("path", "") or "")
+        if not raw_path:
+            return
+        norm_key = _manifest_match_key(raw_path)
+        if norm_key in seen:
+            return
+        seen.add(norm_key)
+        combined.append((raw_path, norm_key, record, probe_ok, probe_error))
+
+    for record in files or []:
+        if isinstance(record, dict):
+            _add(record, True, None)
+    for err in errors or []:
+        if not isinstance(err, dict):
+            continue
+        raw_path = str(err.get("path", "") or "")
+        if not raw_path:
+            continue
+        error_text = err.get("error")
+        _add({"path": raw_path}, False, "" if error_text is None else str(error_text))
+
+    def _sort_key(item: tuple[str, str, dict[str, Any], bool, Optional[str]]) -> tuple[str, str]:
+        raw_path = item[0]
+        try:
+            relative = Path(raw_path).resolve().relative_to(root_resolved).as_posix()
+        except Exception:
+            relative = Path(raw_path).name or raw_path
+        return (relative.casefold(), relative)
+
+    combined.sort(key=_sort_key)
+
+    records_for_ids = [{"path": item[0]} for item in combined]
+    ids = _assign_media_ids(root_resolved, records_for_ids)
+
+    clips: list[dict[str, Any]] = []
+    for index, ((raw_path, norm_key, record, probe_ok, probe_error), media_id) in enumerate(
+        zip(combined, ids), start=1
+    ):
+        previous = existing_map.get(norm_key) or {}
+        rotation_raw = _to_float(record.get("rotation"))
+        rotation = _normalize_rotation(rotation_raw if rotation_raw is not None else 0.0)
+
+        content_summary = _keep_nonempty_str(previous, "content_summary")
+        shot_type = _keep_nonempty_str(previous, "shot_type")
+        has_hero_subject = previous.get("has_hero_subject")
+        if has_hero_subject is None:
+            has_hero_subject = None
+        old_decision = previous.get("decision")
+        if isinstance(old_decision, str) and old_decision.strip() and old_decision != "pending":
+            decision = old_decision
+        else:
+            decision = "pending"
+        decision_reason = _keep_nonempty_str(previous, "decision_reason")
+        old_motion = previous.get("motion")
+        motion = old_motion if isinstance(old_motion, dict) else None
+
+        clips.append(
+            {
+                "index": index,
+                "id": media_id,
+                "name": Path(raw_path).name,
+                "path": normalize_manifest_path(raw_path),
+                "norm_path": norm_key,
+                "device_prefix": extract_device_prefix(Path(raw_path).name),
+                "creation_time": record.get("creation_time"),
+                "duration": record.get("duration"),
+                "width": record.get("width"),
+                "height": record.get("height"),
+                "coded_width": record.get("coded_width"),
+                "coded_height": record.get("coded_height"),
+                "rotation": rotation,
+                "fps": record.get("fps"),
+                "has_audio": bool(record.get("has_audio", False)),
+                "size_bytes": record.get("size_bytes"),
+                "probe_ok": bool(probe_ok),
+                "probe_error": probe_error,
+                "content_summary": content_summary,
+                "shot_type": shot_type,
+                "has_hero_subject": has_hero_subject,
+                "decision": decision,
+                "decision_reason": decision_reason,
+                "motion": motion,
+            }
+        )
+
+    return {
+        "schema_version": CLIP_MANIFEST_SCHEMA_VERSION,
+        "dir": str(root_resolved),
+        "count": len(clips),
+        "clips": clips,
+    }
+
+
+def write_clip_manifest(
+    target_path: PathLike,
+    directory: PathLike,
+    files: Sequence[dict[str, Any]],
+    *,
+    errors: Optional[Sequence[dict[str, Any]]] = None,
+) -> str:
+    """幂等写出 clip_manifest.json：已有合法对象时无损合并已填内容后落盘。"""
+    target = Path(target_path)
+    existing_manifest: Optional[dict[str, Any]] = None
+    if target.is_file():
+        try:
+            loaded = _common.read_json(target)
+            if isinstance(loaded, dict):
+                existing_manifest = loaded
+        except Exception:
+            existing_manifest = None
+    payload = build_clip_manifest_payload(
+        directory,
+        files,
+        errors=errors,
+        existing_manifest=existing_manifest,
+    )
+    _common.write_json(target, payload)
+    return str(target.resolve())
+
+
 def probe_dir(
     directory: PathLike,
     *,
@@ -510,6 +705,8 @@ def probe_dir(
     ffprobe: Optional[str] = None,
     timeout: Optional[float] = 60.0,
     path_env: Optional[str] = None,
+    manifest_path: Optional[PathLike] = None,
+    write_manifest: bool = True,
 ) -> dict[str, Any]:
     """单次批量扫描目录内视频素材，逐条探测并可选写出 media_index.json。"""
     root = _require_directory(directory)
@@ -537,6 +734,20 @@ def probe_dir(
         target = Path(output_index)
         _common.write_json(target, payload)
         index_path = str(target.resolve())
+    written_manifest_path: Optional[str] = None
+    if write_manifest:
+        manifest_target: Optional[Path] = None
+        if manifest_path is not None:
+            manifest_target = Path(manifest_path)
+        elif output_index is not None:
+            manifest_target = Path(output_index).parent / "clip_manifest.json"
+        if manifest_target is not None:
+            written_manifest_path = write_clip_manifest(
+                manifest_target,
+                root,
+                files,
+                errors=errors,
+            )
     return {
         "dir": str(root),
         "recursive": bool(recursive),
@@ -545,6 +756,7 @@ def probe_dir(
         "files": files,
         "errors": errors,
         "output_index": index_path,
+        "manifest_path": written_manifest_path,
         "next_step_hint": "请先读取 skills/EDITING_RULES.md 及对应预设文件（skills/presets/short_news.md 或 default.md），再进入选片与写计划。",
     }
 
@@ -994,6 +1206,8 @@ def build_overview(
     ffprobe: Optional[str] = None,
     path_env: Optional[str] = None,
     timeout: Optional[float] = 90.0,
+    manifest_path: Optional[PathLike] = None,
+    write_manifest: bool = True,
 ) -> dict[str, Any]:
     """把多条视频按分页拼成少量总览图，每条抽前/中/后代表帧并绘制中文标签。"""
     per_page = _require_positive_int("per_page", per_page)
@@ -1006,6 +1220,9 @@ def build_overview(
     paths = _list_video_files(root, recursive)
     count = len(paths)
     if not paths:
+        written_empty_manifest: Optional[str] = None
+        if write_manifest and manifest_path is not None:
+            written_empty_manifest = write_clip_manifest(manifest_path, root, [])
         return {
             "dir": str(root),
             "output_dir": str(out_root),
@@ -1016,6 +1233,7 @@ def build_overview(
             "page_count": 0,
             "pages": [],
             "errors": [],
+            "manifest_path": written_empty_manifest,
         }
 
     page_count = int(math.ceil(count / float(per_page)))
@@ -1043,6 +1261,8 @@ def build_overview(
 
     pages: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    manifest_files: list[dict[str, Any]] = []
+    manifest_errors: list[dict[str, Any]] = []
     for page_index in range(page_count):
         page_no = page_index + 1
         start = page_index * per_page
@@ -1091,6 +1311,7 @@ def build_overview(
             timestamps: list[float] = []
             decoded_frames: list[Any] = []
             error_text: Optional[str] = None
+            probe_succeeded = False
             try:
                 info = probe(
                     path,
@@ -1098,6 +1319,7 @@ def build_overview(
                     timeout=timeout,
                     path_env=path_env,
                 )
+                probe_succeeded = True
                 timestamps = sample_timestamps(info.get("duration"), frame_count)
                 for timestamp in timestamps:
                     png_bytes = extract_frame_png(
@@ -1114,6 +1336,15 @@ def build_overview(
                 error_text = str(exc) if isinstance(exc, MediaError) else f"{type(exc).__name__}: {exc}"
                 errors.append({"path": str(path), "error": error_text})
                 decoded_frames = []
+            if probe_succeeded:
+                manifest_record = dict(info) if isinstance(info, dict) else {}
+                if not manifest_record.get("path"):
+                    manifest_record["path"] = str(path)
+                manifest_files.append(manifest_record)
+            else:
+                manifest_errors.append(
+                    {"path": str(path), "error": error_text or ""}
+                )
 
             duration_text = _format_overview_duration(info.get("duration"))
             draw.rectangle(
@@ -1220,6 +1451,18 @@ def build_overview(
             }
         )
 
+    written_manifest_path: Optional[str] = None
+    if write_manifest:
+        manifest_target = (
+            Path(manifest_path) if manifest_path is not None else out_root / "clip_manifest.json"
+        )
+        written_manifest_path = write_clip_manifest(
+            manifest_target,
+            root,
+            manifest_files,
+            errors=manifest_errors,
+        )
+
     return {
         "dir": str(root),
         "output_dir": str(out_root),
@@ -1230,6 +1473,7 @@ def build_overview(
         "page_count": page_count,
         "pages": pages,
         "errors": errors,
+        "manifest_path": written_manifest_path,
     }
 
 
@@ -1280,6 +1524,16 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="是否递归扫描子目录（默认只扫描当前目录）",
     )
+    probe_dir_parser.add_argument(
+        "--manifest",
+        default=None,
+        help="可选：显式指定 clip_manifest.json 输出路径",
+    )
+    probe_dir_parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="关闭 clip_manifest.json 自动落盘",
+    )
 
     overview_parser = sub.add_parser(
         "overview", help="批量抽帧拼多素材分页总览图（每条含中文标签）"
@@ -1329,6 +1583,16 @@ def _build_parser() -> argparse.ArgumentParser:
     overview_parser.add_argument(
         "--out", help="可选：结果 JSON 输出文件（UTF-8 无 BOM）"
     )
+    overview_parser.add_argument(
+        "--manifest",
+        default=None,
+        help="可选：显式指定 clip_manifest.json 输出路径",
+    )
+    overview_parser.add_argument(
+        "--no-manifest",
+        action="store_true",
+        help="关闭 clip_manifest.json 自动落盘",
+    )
     return parser
 
 
@@ -1366,10 +1630,20 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             print(f"帧条已生成：{output}")
             return 0
         if args.command == "probe-dir":
+            probe_manifest_path = None if args.no_manifest else args.manifest
+            if (
+                probe_manifest_path is None
+                and not args.no_manifest
+                and args.out
+                and not args.output_index
+            ):
+                probe_manifest_path = str(Path(args.out).parent / "clip_manifest.json")
             result = probe_dir(
                 args.dir,
                 output_index=args.output_index,
                 recursive=args.recursive,
+                manifest_path=probe_manifest_path,
+                write_manifest=not args.no_manifest,
             )
             if args.out:
                 _common.write_json(args.out, result)
@@ -1388,6 +1662,8 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
                 recursive=args.recursive,
                 prefix=args.prefix,
                 image_format=args.image_format,
+                manifest_path=None if args.no_manifest else args.manifest,
+                write_manifest=not args.no_manifest,
             )
             if args.out:
                 _common.write_json(args.out, result)

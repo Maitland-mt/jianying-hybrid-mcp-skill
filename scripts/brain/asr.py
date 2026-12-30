@@ -396,6 +396,257 @@ def snap_segments_to_silence(
     return cut_points
 
 
+def snap_sentence_and_word_gaps(
+    segments: Sequence[Segment],
+    samples: Any,
+    sr: int = DEFAULT_SR,
+    *,
+    min_gap_sec: float = 0.22,
+    pad_sec: float = 0.12,
+    search_window_sec: float = 0.12,
+) -> tuple[list[Segment], list[Segment], list[Segment]]:
+    """句级 RMS 谷底吸附 + 句内/跨句短停顿词隙检出 + 轻量句级摘要。
+
+    返回 ``(enriched_segments, all_word_gaps, sentence_summary)``：
+    - ``enriched_segments`` 为每条 segment 的浅拷贝，新增
+      ``snapped_start_sec`` / ``snapped_end_sec`` / ``word_gaps``，并原样保留
+      完整 ``words`` 数组（不修改调用方传入的字典）；
+    - ``all_word_gaps`` 汇总句内与跨句短停顿词隙，``is_inter_segment`` 区分；
+    - ``sentence_summary`` 为不含完整 ``words`` 数组的轻量摘要视图。
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover
+        raise _common.BrainError(
+            "缺少 numpy，无法执行句级静音谷底吸附；请先执行：pip install numpy"
+        ) from exc
+
+    sr_f = float(sr)
+    if sr_f <= 0:
+        raise _common.BrainError(f"采样率必须大于 0：{sr}")
+    try:
+        n_samples = len(samples)
+    except TypeError:
+        n_samples = 0
+    duration = float(n_samples) / sr_f if n_samples > 0 else 0.0
+
+    if n_samples > 0:
+        envelope = compute_rms_envelope(samples, sr_f)
+        frame_times = _rms_frame_times(n_samples, sr_f)
+    else:
+        envelope = np.zeros((0,), dtype=np.float32)
+        frame_times = np.zeros((0,), dtype=np.float64)
+
+    min_gap = max(0.0, float(min_gap_sec))
+    pad = max(0.0, float(pad_sec))
+    search_w = max(0.0, float(search_window_sec))
+
+    parsed: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segments):
+        if not isinstance(seg, dict):
+            continue
+        try:
+            seg_start = float(seg["start"])
+            seg_end = float(seg["end"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not (math.isfinite(seg_start) and math.isfinite(seg_end)):
+            continue
+        raw_words = seg.get("words")
+        words_list = list(raw_words) if isinstance(raw_words, (list, tuple)) else []
+        valid_words: list[tuple[int, dict[str, Any], float, float]] = []
+        for wi, word in enumerate(words_list):
+            if not isinstance(word, dict):
+                continue
+            try:
+                ws = float(word.get("start_sec"))
+                we = float(word.get("end_sec"))
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(ws) and math.isfinite(we)):
+                continue
+            valid_words.append((wi, word, ws, we))
+        if valid_words:
+            raw_left = min(item[2] for item in valid_words)
+            raw_right = max(item[3] for item in valid_words)
+        else:
+            raw_left, raw_right = seg_start, seg_end
+        if raw_right < raw_left:
+            raw_left, raw_right = raw_right, raw_left
+        parsed.append(
+            {
+                "index": idx,
+                "seg": seg,
+                "words_list": words_list,
+                "valid_words": valid_words,
+                "raw_left": raw_left,
+                "raw_right": raw_right,
+            }
+        )
+
+    def _gap_valley(gap_start: float, gap_end: float) -> float:
+        midpoint = (gap_start + gap_end) / 2.0
+        valley = _find_rms_valley(
+            midpoint, gap_start, gap_end, envelope, frame_times
+        )
+        if valley is None:
+            valley = midpoint
+        return min(max(float(valley), gap_start), gap_end)
+
+    enriched: list[Segment] = []
+    all_gaps: list[Segment] = []
+    summary: list[Segment] = []
+
+    for pos, rec in enumerate(parsed):
+        idx = int(rec["index"])
+        seg = rec["seg"]
+        valid_words = rec["valid_words"]
+        raw_left = float(rec["raw_left"])
+        raw_right = float(rec["raw_right"])
+        prev_right = float(parsed[pos - 1]["raw_right"]) if pos > 0 else None
+        next_left = (
+            float(parsed[pos + 1]["raw_left"]) if pos + 1 < len(parsed) else None
+        )
+
+        if duration <= 0:
+            snapped_start = raw_left
+            snapped_end = raw_right
+        else:
+            if prev_right is not None and prev_right >= raw_left:
+                snapped_start = raw_left
+            else:
+                left_floor = max(0.0, prev_right) if prev_right is not None else 0.0
+                target_start = max(left_floor, raw_left - pad)
+                start_lo = max(0.0, left_floor, target_start - search_w)
+                start_hi = min(duration, raw_left)
+                if start_hi < start_lo:
+                    start_hi = start_lo
+                valley = _find_rms_valley(
+                    target_start, start_lo, start_hi, envelope, frame_times
+                )
+                if valley is None:
+                    valley = target_start
+                snapped_start = min(max(float(valley), left_floor), raw_left)
+                snapped_start = min(max(snapped_start, 0.0), duration)
+
+            if next_left is not None and next_left <= raw_right:
+                snapped_end = raw_right
+            else:
+                next_bound = next_left if next_left is not None else duration
+                target_end = min(next_bound, raw_right + pad)
+                end_lo = max(0.0, raw_right)
+                end_hi = min(duration, next_bound, target_end + search_w)
+                if end_hi < end_lo:
+                    end_hi = end_lo
+                valley = _find_rms_valley(
+                    target_end, end_lo, end_hi, envelope, frame_times
+                )
+                if valley is None:
+                    valley = target_end
+                upper = min(duration, next_bound)
+                if upper < raw_right:
+                    upper = raw_right
+                snapped_end = min(max(float(valley), raw_right), upper)
+
+            if snapped_end < snapped_start:
+                snapped_end = snapped_start
+
+        snapped_start_r = round(float(snapped_start), 3)
+        snapped_end_r = round(float(snapped_end), 3)
+
+        local_gaps: list[Segment] = []
+        for k in range(len(valid_words) - 1):
+            wi, word, _ws, we = valid_words[k]
+            _next_wi, next_word, next_ws, _next_we = valid_words[k + 1]
+            gap_start = we
+            gap_end = next_ws
+            gap_sec = gap_end - gap_start
+            if gap_sec < min_gap - 1e-9:
+                continue
+            valley = _gap_valley(gap_start, gap_end)
+            entry = {
+                "segment_index": idx,
+                "after_word_index": wi,
+                "prev_word": str(word.get("word", "")),
+                "next_word": str(next_word.get("word", "")),
+                "start_sec": round(gap_start, 3),
+                "end_sec": round(gap_end, 3),
+                "gap_sec": round(gap_sec, 3),
+                "valley_sec": round(valley, 3),
+                "is_inter_segment": False,
+            }
+            local_gaps.append(entry)
+            all_gaps.append(dict(entry))
+
+        item = dict(seg)
+        item["snapped_start_sec"] = snapped_start_r
+        item["snapped_end_sec"] = snapped_end_r
+        item["word_gaps"] = local_gaps
+        enriched.append(item)
+
+        summary.append(
+            {
+                "index": idx,
+                "start": seg.get("start", raw_left),
+                "end": seg.get("end", raw_right),
+                "snapped_start_sec": snapped_start_r,
+                "snapped_end_sec": snapped_end_r,
+                "text": str(seg.get("text", "")),
+                "word_count": len(rec["words_list"]),
+                "word_gap_count": len(local_gaps),
+                "word_gaps": [
+                    {
+                        "prev_word": gap["prev_word"],
+                        "next_word": gap["next_word"],
+                        "gap_sec": gap["gap_sec"],
+                        "valley_sec": gap["valley_sec"],
+                    }
+                    for gap in local_gaps
+                ],
+            }
+        )
+
+    for pos in range(len(parsed) - 1):
+        prev = parsed[pos]
+        nxt = parsed[pos + 1]
+        prev_valid = prev["valid_words"]
+        next_valid = nxt["valid_words"]
+        if prev_valid:
+            gap_start = float(prev_valid[-1][3])
+            after_word_index = int(prev_valid[-1][0])
+            prev_word_text = str(prev_valid[-1][1].get("word", ""))
+        else:
+            gap_start = float(prev["raw_right"])
+            after_word_index = -1
+            prev_word_text = ""
+        if next_valid:
+            gap_end = float(next_valid[0][2])
+            next_word_text = str(next_valid[0][1].get("word", ""))
+        else:
+            gap_end = float(nxt["raw_left"])
+            next_word_text = ""
+        gap_sec = gap_end - gap_start
+        if gap_sec < min_gap - 1e-9:
+            continue
+        valley = _gap_valley(gap_start, gap_end)
+        all_gaps.append(
+            {
+                "segment_index": int(prev["index"]),
+                "after_word_index": after_word_index,
+                "prev_word": prev_word_text,
+                "next_word": next_word_text,
+                "start_sec": round(gap_start, 3),
+                "end_sec": round(gap_end, 3),
+                "gap_sec": round(gap_sec, 3),
+                "valley_sec": round(valley, 3),
+                "is_inter_segment": True,
+            }
+        )
+
+    all_gaps.sort(key=lambda item: (item["start_sec"], item["end_sec"]))
+    return enriched, all_gaps, summary
+
+
 # ---------------------------------------------------------------- 繁转简
 
 
@@ -1115,6 +1366,9 @@ def _build_result(
     word_timestamps: bool = False,
     snap_silence: bool = False,
     cut_points: Optional[list[Segment]] = None,
+    snapped_segments: Optional[list[Segment]] = None,
+    word_gaps: Optional[list[Segment]] = None,
+    sentence_summary: Optional[list[Segment]] = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "source": str(Path(source).expanduser()),
@@ -1136,6 +1390,15 @@ def _build_result(
     if snap_silence:
         result["snap_silence"] = True
         result["cut_points"] = list(cut_points or [])
+        if snapped_segments is not None:
+            result["segments"] = snapped_segments
+        result["word_gaps"] = list(word_gaps or [])
+        result["sentence_summary"] = list(sentence_summary or [])
+    if word_timestamps and snap_silence and snapped_segments is not None:
+        result["segments"] = [
+            dict(seg, words=list(seg.get("words") or []))
+            for seg in result["segments"]
+        ]
     return result
 
 
@@ -1179,6 +1442,93 @@ def _compute_cut_points(
             for point in points
         ]
     return points
+
+
+def _shift_gap_times(gap: Segment, offset: float) -> Segment:
+    item = dict(gap)
+    for key in ("start_sec", "end_sec", "valley_sec"):
+        if key in item:
+            item[key] = round(float(item[key]) + offset, 3)
+    return item
+
+
+def _compute_sentence_snap(
+    audio: Any,
+    segments: Sequence[Segment],
+    offset: float = 0.0,
+) -> tuple[Optional[list[Segment]], list[Segment], list[Segment]]:
+    """把绝对时间戳分段平移回音频相对时间做句级/词隙吸附，再把时间加回 offset。"""
+    try:
+        n_samples = len(audio)
+    except TypeError:
+        n_samples = 0
+    if n_samples <= 0 or not segments:
+        return None, [], []
+
+    originals: list[Segment] = []
+    shifted: list[Segment] = []
+    for seg in segments:
+        if not isinstance(seg, dict):
+            continue
+        item = dict(seg)
+        item["start"] = float(seg["start"]) - offset
+        item["end"] = float(seg["end"]) - offset
+        words = seg.get("words")
+        if isinstance(words, (list, tuple)) and words:
+            item["words"] = [
+                dict(
+                    word,
+                    start_sec=float(word["start_sec"]) - offset,
+                    end_sec=float(word["end_sec"]) - offset,
+                )
+                for word in words
+                if isinstance(word, dict)
+            ]
+        originals.append(seg)
+        shifted.append(item)
+    if not shifted:
+        return None, [], []
+
+    enriched_rel, gaps_rel, summary_rel = snap_sentence_and_word_gaps(
+        shifted, audio, DEFAULT_SR
+    )
+
+    enriched_abs: list[Segment] = []
+    for orig, rel in zip(originals, enriched_rel):
+        item = dict(orig)
+        item["snapped_start_sec"] = round(
+            float(rel["snapped_start_sec"]) + offset, 3
+        )
+        item["snapped_end_sec"] = round(float(rel["snapped_end_sec"]) + offset, 3)
+        item["word_gaps"] = [
+            _shift_gap_times(gap, offset) for gap in rel.get("word_gaps", [])
+        ]
+        enriched_abs.append(item)
+
+    summary_abs: list[Segment] = []
+    for entry in summary_rel:
+        item = dict(entry)
+        item["start"] = round(float(entry["start"]) + offset, 3)
+        item["end"] = round(float(entry["end"]) + offset, 3)
+        item["snapped_start_sec"] = round(
+            float(entry["snapped_start_sec"]) + offset, 3
+        )
+        item["snapped_end_sec"] = round(
+            float(entry["snapped_end_sec"]) + offset, 3
+        )
+        item["word_gaps"] = [
+            {
+                "prev_word": gap["prev_word"],
+                "next_word": gap["next_word"],
+                "gap_sec": gap["gap_sec"],
+                "valley_sec": round(float(gap["valley_sec"]) + offset, 3),
+            }
+            for gap in entry.get("word_gaps", [])
+        ]
+        summary_abs.append(item)
+
+    gaps_abs = [_shift_gap_times(gap, offset) for gap in gaps_rel]
+    return enriched_abs, gaps_abs, summary_abs
 
 
 def transcribe(
@@ -1250,14 +1600,27 @@ def transcribe(
         )
         if cached_segments is not None:
             cached_cut_points: Optional[list[Segment]] = None
+            cached_snapped: Optional[list[Segment]] = None
+            cached_word_gaps: list[Segment] = []
+            cached_sentence_summary: list[Segment] = []
             if snap:
                 cached_audio = decode_pcm(
                     source_path, start=start, end=end, sr=DEFAULT_SR
                 )
+                cached_offset = start if start is not None else 0.0
                 cached_cut_points = _compute_cut_points(
                     cached_audio,
                     cached_segments,
-                    offset=start if start is not None else 0.0,
+                    offset=cached_offset,
+                )
+                (
+                    cached_snapped,
+                    cached_word_gaps,
+                    cached_sentence_summary,
+                ) = _compute_sentence_snap(
+                    cached_audio,
+                    cached_segments,
+                    offset=cached_offset,
                 )
             return _build_result(
                 source_path,
@@ -1273,6 +1636,9 @@ def transcribe(
                 word_timestamps=word_ts,
                 snap_silence=snap,
                 cut_points=cached_cut_points,
+                snapped_segments=cached_snapped,
+                word_gaps=cached_word_gaps,
+                sentence_summary=cached_sentence_summary,
             )
 
     audio = decode_pcm(source_path, start=start, end=end, sr=DEFAULT_SR)
@@ -1343,8 +1709,14 @@ def transcribe(
                 )
 
     cut_points: Optional[list[Segment]] = None
+    snapped_segments: Optional[list[Segment]] = None
+    word_gaps: list[Segment] = []
+    sentence_summary: list[Segment] = []
     if snap:
         cut_points = _compute_cut_points(audio, processed, offset=offset)
+        snapped_segments, word_gaps, sentence_summary = _compute_sentence_snap(
+            audio, processed, offset=offset
+        )
 
     try:
         write_cache(
@@ -1378,6 +1750,9 @@ def transcribe(
         word_timestamps=word_ts,
         snap_silence=snap,
         cut_points=cut_points,
+        snapped_segments=snapped_segments,
+        word_gaps=word_gaps,
+        sentence_summary=sentence_summary,
     )
 
 

@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 PROJECT_NAME = "jianying-hybrid-mcp-skill"
-PROJECT_VERSION = "0.3.0"
+PROJECT_VERSION = "0.3.1"
 DEFAULT_BUNDLE_FILENAME = f"{PROJECT_NAME}-v{PROJECT_VERSION}-bundle.zip"
 
 
@@ -71,6 +71,7 @@ REQUIRED_ENV_SETUP_PHRASES = (
     "--draft-root",
     "--no-verify",
     "python tests/smoke_test.py",
+    "新建一个空白对话窗口",
 )
 
 
@@ -281,6 +282,7 @@ def verify_bundle(zip_path: str | os.PathLike[str], *, run_runtime_checks: bool 
                     "skills/presets/default.md",
                     "scripts/brain/motion.py",
                     "scripts/mcp_adapter/cli.py",
+                    "scripts/plain_draft/snap.py",
                     "tests/smoke_test.py",
                     "scripts/env_check.py",
                 )

@@ -314,6 +314,108 @@ class TestCliBuildReports(unittest.TestCase):
         self.assertIn("纯相位越界提示", joined)
         self.assertIn("transition", joined)
 
+    def test_validate_asr_report_warn_ok_true(self) -> None:
+        plan_path = self._write_json(
+            "plan_asr.json",
+            self._plan(source_start_us=1_000_000, source_duration_us=2_000_000),
+        )
+        asr_path_1 = self._write_json(
+            "asr_1.json",
+            {
+                "path": "clip.mp4",
+                "words": [{"word": "采访", "start_sec": 0.95, "end_sec": 1.05}],
+            },
+        )
+        asr_path_2 = self._write_json(
+            "asr_2.json",
+            {
+                "path": "clip.mp4",
+                "words": [{"word": "结尾", "start_sec": 2.95, "end_sec": 3.05}],
+            },
+        )
+        code, out, err = self._run_cli(
+            [
+                "validate",
+                str(plan_path),
+                "--base-dir",
+                str(self.tmp),
+                "--asr-report",
+                str(asr_path_1),
+                "--asr-report",
+                str(asr_path_2),
+                "--json",
+            ]
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIs(payload["ok"], True)
+        joined = "\n".join(payload["warnings"])
+        self.assertIn("ASR 吃字提示", joined)
+        self.assertIn("采访", joined)
+        self.assertIn("结尾", joined)
+        self.assertIn("snap", joined)
+
+    def test_build_receipt_and_handoff_map_file(self) -> None:
+        plan_path = self._write_json("plan_handoff.json", self._plan())
+        code, out, err = self._run_cli(
+            self._build_argv(plan_path, "handoff_json_out")
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertTrue(payload["handoff_map_path"])
+        handoff_path = Path(payload["handoff_map_path"])
+        self.assertTrue(handoff_path.is_file())
+        self.assertEqual(handoff_path.name, "handoff_map.json")
+        self.assertEqual(
+            handoff_path.parent.resolve(),
+            Path(payload["output_dir"]).resolve(),
+        )
+        handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        self.assertEqual(handoff["draft_name"], payload["draft_name"])
+        self.assertEqual(handoff["draft_id"], payload["draft_id"])
+        self.assertEqual(
+            handoff["video_tracks"][0]["segments"][0]["name"], "背光镜头"
+        )
+        self.assertEqual(
+            handoff["pending_refinements"], payload["pending_refinements"]
+        )
+
+        code, text_out, err = self._run_cli(
+            self._build_argv(plan_path, "handoff_text_out", as_json=False)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn("交接地图：", text_out)
+        self.assertIn("handoff_map.json", text_out)
+
+    def test_build_backlit_refreshes_handoff_pending(self) -> None:
+        plan_path = self._write_json(
+            "plan_handoff_backlit.json", self._plan()
+        )
+        motion_path = self._write_json(
+            "motion_handoff.json", self._motion_report(backlit=True)
+        )
+        code, out, err = self._run_cli(
+            self._build_argv(
+                plan_path,
+                "handoff_backlit_out",
+                extra=["--motion-report", str(motion_path)],
+            )
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        handoff_path = Path(payload["handoff_map_path"])
+        handoff = json.loads(handoff_path.read_text(encoding="utf-8"))
+        self.assertEqual(len(handoff["pending_refinements"]), 1)
+        self.assertEqual(
+            handoff["pending_refinements"], payload["pending_refinements"]
+        )
+        self.assertTrue(
+            any(
+                "backlit_underexposed" in reason
+                for reason in handoff["pending_refinements"][0]["reasons"]
+            )
+        )
+
     def test_build_without_new_params_backward_compatible(self) -> None:
         plan_path = self._write_json("plan.json", self._plan())
         code, out, err = self._run_cli(

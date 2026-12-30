@@ -4,7 +4,7 @@
 
 模块构成：
 - policy：版本锁、工具硬屏蔽清单（3 个 app-only + 豆包/拉新/Hub/布局工具）、参数防呆守卫、
-          中文导演单 4 条强约束生成器与大白话确认词构造器；
+          中文导演单 3 条强约束生成器与大白话确认词构造器；
 - transport：单连接 STDIO JSON-RPC 2.0 保活传输层（防 cardId 报 stale_interaction）
              与纯内存 InMemoryMockTransport；
 - client：严格串行任务队列、2～3 秒批次缓冲、人工确认门禁、project_switch_required 切换门禁、
@@ -78,23 +78,33 @@ from .transport import (
 )
 from .workflows import (
     ALLOWED_ADJUST_SLIDERS,
+    ALLOWED_IN_PLACE_EDIT_OPS,
+    DEFAULT_TITLE_TOP_PCT,
     MAX_ADJUST_VALUE,
     MIN_ADJUST_VALUE,
     ROUTE_1_MAX_BROLL,
     ROUTE_1_NAME,
     ROUTE_3_NAME,
     ROUTE_3_PASTE_GUIDE,
+    STABILIZE_DISABLED_MESSAGE,
+    TITLE_TOP_MAX_PCT,
+    TITLE_TOP_MIN_PCT,
     VISUAL_VERIFY_REMINDER,
     BrollClipSpec,
     RouteDecision,
     build_route_3_broll_plan,
     choose_broll_route,
+    compile_broll_route_1_prompt,
+    compile_in_place_edit_prompt,
     execute_broll_append,
     execute_broll_route_1,
     execute_broll_route_3,
+    load_handoff_map,
     normalize_broll_items,
+    resolve_handoff_segment,
     run_clip_color_adjust,
     run_clip_stabilization,
+    run_in_place_edit,
     run_zero_credit_export,
 )
 
@@ -167,8 +177,18 @@ __all__ = [
     "MAX_ADJUST_VALUE",
     "VISUAL_VERIFY_REMINDER",
     "ROUTE_3_PASTE_GUIDE",
+    "STABILIZE_DISABLED_MESSAGE",
+    "ALLOWED_IN_PLACE_EDIT_OPS",
+    "TITLE_TOP_MIN_PCT",
+    "TITLE_TOP_MAX_PCT",
+    "DEFAULT_TITLE_TOP_PCT",
     "BrollClipSpec",
     "RouteDecision",
+    "load_handoff_map",
+    "resolve_handoff_segment",
+    "compile_in_place_edit_prompt",
+    "run_in_place_edit",
+    "compile_broll_route_1_prompt",
     "run_clip_stabilization",
     "run_clip_color_adjust",
     "run_zero_credit_export",
