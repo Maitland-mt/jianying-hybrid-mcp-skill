@@ -560,6 +560,201 @@ class TestMotionSnap(SnapTestBase):
         self.assertEqual(receipt["motion"]["adjustments"], [])
 
 
+class TestRevealPanProtection(SnapTestBase):
+    def _motion_report(self) -> dict:
+        return {
+            "videos": [
+                {
+                    "path": "reveal.mp4",
+                    "duration": 10.0,
+                    "virtual_segments": [
+                        {
+                            "phase_type": "static",
+                            "start_sec": 0.0,
+                            "end_sec": 1.0,
+                            "safe_start_sec": 0.0,
+                            "safe_end_sec": 1.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                        {
+                            "phase_type": "fast_pan",
+                            "start_sec": 1.0,
+                            "end_sec": 4.0,
+                            "safe_start_sec": 1.0,
+                            "safe_end_sec": 4.0,
+                            "stability_score": 85.0,
+                            "exposure_rank": 2,
+                            "direction_consistency": 0.95,
+                            "direction_reversals": 0,
+                            "is_complete_motion": True,
+                        },
+                        {
+                            "phase_type": "static",
+                            "start_sec": 4.0,
+                            "end_sec": 5.0,
+                            "safe_start_sec": 4.0,
+                            "safe_end_sec": 5.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                    ],
+                },
+                {
+                    "path": "reveal_osc.mp4",
+                    "duration": 10.0,
+                    "virtual_segments": [
+                        {"phase_type": "oscillating", "start_sec": 0.0, "end_sec": 3.0},
+                        {
+                            "phase_type": "static",
+                            "start_sec": 3.0,
+                            "end_sec": 4.0,
+                            "safe_start_sec": 3.0,
+                            "safe_end_sec": 4.0,
+                            "stability_score": 88.0,
+                            "exposure_rank": 1,
+                        },
+                        {
+                            "phase_type": "fast_pan",
+                            "start_sec": 4.0,
+                            "end_sec": 7.0,
+                            "safe_start_sec": 4.0,
+                            "safe_end_sec": 7.0,
+                            "stability_score": 95.0,
+                            "exposure_rank": 1,
+                            "direction_consistency": 0.95,
+                            "direction_reversals": 0,
+                            "is_complete_motion": True,
+                        },
+                        {
+                            "phase_type": "static",
+                            "start_sec": 7.0,
+                            "end_sec": 8.0,
+                            "safe_start_sec": 7.0,
+                            "safe_end_sec": 8.0,
+                            "stability_score": 88.0,
+                            "exposure_rank": 1,
+                        },
+                    ],
+                },
+                {
+                    "path": "shaky_low.mp4",
+                    "duration": 10.0,
+                    "virtual_segments": [
+                        {
+                            "phase_type": "static",
+                            "start_sec": 0.0,
+                            "end_sec": 1.0,
+                            "safe_start_sec": 0.0,
+                            "safe_end_sec": 1.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                        {
+                            "phase_type": "fast_pan",
+                            "start_sec": 1.0,
+                            "end_sec": 4.0,
+                            "safe_start_sec": 1.0,
+                            "safe_end_sec": 4.0,
+                            "stability_score": 95.0,
+                            "exposure_rank": 1,
+                            "direction_consistency": 0.5,
+                            "direction_reversals": 0,
+                            "is_complete_motion": False,
+                        },
+                        {
+                            "phase_type": "static",
+                            "start_sec": 4.0,
+                            "end_sec": 5.0,
+                            "safe_start_sec": 4.0,
+                            "safe_end_sec": 5.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                    ],
+                },
+                {
+                    "path": "shaky_rev.mp4",
+                    "duration": 10.0,
+                    "virtual_segments": [
+                        {
+                            "phase_type": "static",
+                            "start_sec": 0.0,
+                            "end_sec": 1.0,
+                            "safe_start_sec": 0.0,
+                            "safe_end_sec": 1.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                        {
+                            "phase_type": "slow_pan",
+                            "start_sec": 1.0,
+                            "end_sec": 4.0,
+                            "safe_start_sec": 1.0,
+                            "safe_end_sec": 4.0,
+                            "stability_score": 95.0,
+                            "exposure_rank": 1,
+                            "direction_consistency": 0.95,
+                            "direction_reversals": 3,
+                            "is_complete_motion": False,
+                        },
+                        {
+                            "phase_type": "static",
+                            "start_sec": 4.0,
+                            "end_sec": 5.0,
+                            "safe_start_sec": 4.0,
+                            "safe_end_sec": 5.0,
+                            "stability_score": 90.0,
+                            "exposure_rank": 1,
+                        },
+                    ],
+                },
+            ]
+        }
+
+    def test_complete_reveal_pan_preserved_and_shaky_pans_still_snapped(self) -> None:
+        plan = _plan(
+            tracks=[
+                _track(
+                    "main",
+                    [
+                        _seg("reveal.mp4", 0.0, 5.0, 0.0, name="完整揭示摇镜"),
+                        _seg("reveal_osc.mp4", 0.0, 8.0, 5.0, name="摇镜含抽动"),
+                        _seg("shaky_low.mp4", 0.0, 5.0, 13.0, name="低一致性晃动"),
+                        _seg("shaky_rev.mp4", 0.0, 5.0, 18.0, name="多次折返晃动"),
+                    ],
+                )
+            ],
+            export_range={"start_sec": 0.0, "duration_sec": 23.0},
+        )
+        snapped, receipt = snap_edit_plan(plan, motion_report=self._motion_report())
+        segs = snapped["video_tracks"][0]["segments"]
+
+        # 完整起幅 -> 摇镜 -> 落幅 5 秒区间原样保留，绝不裁短为尾部 1 秒静态
+        reveal = segs[0]
+        self.assertAlmostEqual(reveal["source_start_sec"], 0.0, places=3)
+        self.assertAlmostEqual(reveal["source_duration_sec"], 5.0, places=3)
+        self.assertAlmostEqual(reveal["target_duration_sec"], 5.0, places=3)
+
+        adjusted_paths = {
+            item["path"] for item in receipt["motion"]["adjustments"]
+        }
+        self.assertNotIn("reveal.mp4", adjusted_paths)
+
+        # 踩入 oscillating 的摇镜仍被平移/修边
+        reveal_osc = segs[1]
+        self.assertIn("reveal_osc.mp4", adjusted_paths)
+        self.assertAlmostEqual(reveal_osc["source_duration_sec"], 3.0, places=3)
+
+        # 低方向一致性 / 多次折返的晃动摇镜仍被修边到稳段
+        for idx, path in ((2, "shaky_low.mp4"), (3, "shaky_rev.mp4")):
+            seg = segs[idx]
+            self.assertIn(path, adjusted_paths)
+            self.assertAlmostEqual(seg["source_start_sec"], 1.0, places=3)
+            self.assertAlmostEqual(seg["source_duration_sec"], 3.0, places=3)
+        self._assert_valid(snapped)
+
+
 # ============================================================ C 备选池灌装
 
 
@@ -652,10 +847,22 @@ class TestBackupFill(SnapTestBase):
 
         # 自动补齐 export_range 防止备选混入正片
         self.assertAlmostEqual(snapped["export_range"]["duration_sec"], 30.0, places=3)
+        # V1 主轨绝不被自动灌装污染，只保留原正片 1 条
         main_segs = snapped["video_tracks"][0]["segments"]
-        added_segs = main_segs[1:]
+        self.assertEqual(len(main_segs), 1)
+        self.assertEqual(main_segs[0]["path"], "main.mp4")
+        # 自动灌装写入独立 role == backup_pool 轨道
+        backup_tracks = [
+            track
+            for track in snapped["video_tracks"][1:]
+            if track.get("role") == "backup_pool"
+        ]
+        self.assertEqual(len(backup_tracks), 1)
+        self.assertEqual(backup_tracks[0]["name"], "backup_pool")
+        self.assertEqual(fill["backup_track"], "backup_pool")
+        added_segs = backup_tracks[0]["segments"]
         self.assertEqual(len(added_segs), 6)
-        # 起点 = max(正片时长 30, V1 最右终点 30) + 5 = 35，依次无缝顺排
+        # 起点 = max(正片时长 30, 已有备选最右终点) + 5 = 35，依次无缝顺排
         self.assertAlmostEqual(added_segs[0]["target_start_sec"], 35.0, places=3)
         cursor = 35.0
         for seg in added_segs:
@@ -747,9 +954,75 @@ class TestBackupFill(SnapTestBase):
         self.assertEqual(manual["path"], "manual_backup.mp4")
         self.assertAlmostEqual(manual["target_start_sec"], 35.0, places=3)
         self.assertEqual(manual["note"], "人工备选")
-        added = snapped["video_tracks"][0]["segments"][2:]
-        # max(正片 30, 已有 V1 最右终点 38) + 5 = 43
+        # 自动灌装不写入 V1 主轨（仍只有正片 + 历史手动备选 2 条）
+        self.assertEqual(len(snapped["video_tracks"][0]["segments"]), 2)
+        backup_tracks = [
+            track
+            for track in snapped["video_tracks"][1:]
+            if track.get("role") == "backup_pool"
+        ]
+        self.assertEqual(len(backup_tracks), 1)
+        added = backup_tracks[0]["segments"]
+        self.assertEqual(len(added), 5)
+        # max(正片 30, 已有 V1 最右备选终点 38) + 5 = 43
         self.assertAlmostEqual(added[0]["target_start_sec"], 43.0, places=3)
+        self._assert_valid(snapped)
+
+    def test_existing_independent_backup_track_reused_without_touching_v1(self) -> None:
+        plan = _plan(
+            tracks=[
+                _track(
+                    "main",
+                    [_seg("main.mp4", 0.0, 30.0, 0.0, name="正片")],
+                ),
+                _track(
+                    "backup_pool",
+                    [
+                        _seg(
+                            "existing_backup.mp4",
+                            0.0,
+                            4.0,
+                            40.0,
+                            role="backup_pool",
+                            mute=True,
+                            note="已有独立备选",
+                        )
+                    ],
+                    role="backup_pool",
+                ),
+            ],
+            export_range={"start_sec": 0.0, "duration_sec": 30.0},
+        )
+        clips = [
+            self._clip(
+                "SONY_{:04d}.MP4".format(i),
+                "2025-01-01T{:02d}:{:02d}:00Z".format(10 + (i * 15) // 60, (i * 15) % 60),
+                80.0,
+            )
+            for i in range(1, 11)
+        ]
+        snapped, receipt = snap_edit_plan(
+            plan,
+            manifest_path={"clips": clips},
+            fill_backup=True,
+        )
+        fill = receipt["backup_fill"]
+        self.assertEqual(fill["existing_backup_count"], 1)
+        self.assertEqual(fill["added_backup_count"], 5)
+        # 不新建第二条 backup_pool 轨，复用已有独立轨
+        backup_tracks = [
+            track
+            for track in snapped["video_tracks"][1:]
+            if track.get("role") == "backup_pool"
+        ]
+        self.assertEqual(len(backup_tracks), 1)
+        self.assertEqual(len(snapped["video_tracks"]), 2)
+        self.assertEqual(len(snapped["video_tracks"][0]["segments"]), 1)
+        segments = backup_tracks[0]["segments"]
+        self.assertEqual(len(segments), 6)
+        self.assertEqual(segments[0]["path"], "existing_backup.mp4")
+        # max(正片 30, 已有独立备选终点 44) + 5 = 49
+        self.assertAlmostEqual(segments[1]["target_start_sec"], 49.0, places=3)
         self._assert_valid(snapped)
 
     def test_preview_segment_and_candidate_exclusions(self) -> None:
@@ -800,7 +1073,13 @@ class TestBackupFill(SnapTestBase):
         fill = receipt["backup_fill"]
         self.assertEqual(fill["available_count"], 1)
         self.assertEqual(fill["added_backup_count"], 1)
-        added = snapped["video_tracks"][0]["segments"][1]
+        self.assertEqual(len(snapped["video_tracks"][0]["segments"]), 1)
+        backup_track = [
+            track
+            for track in snapped["video_tracks"][1:]
+            if track.get("role") == "backup_pool"
+        ][0]
+        added = backup_track["segments"][0]
         self.assertEqual(added["path"], "DJI_0001.MP4")
         # 稳段 [2,9] 长 7s，目标 4s：中段靠前起取 -> 2 + (7-4)*0.35 = 3.05
         self.assertAlmostEqual(added["source_start_sec"], 3.05, places=3)
@@ -819,12 +1098,64 @@ class TestBackupFill(SnapTestBase):
         )
         fill = receipt["backup_fill"]
         self.assertEqual(fill["added_backup_count"], 1)
-        added = snapped["video_tracks"][0]["segments"][1]
+        self.assertEqual(len(snapped["video_tracks"][0]["segments"]), 1)
+        backup_track = [
+            track
+            for track in snapped["video_tracks"][1:]
+            if track.get("role") == "backup_pool"
+        ][0]
+        added = backup_track["segments"][0]
         self.assertTrue(added["path"].endswith("GOPR0001.MP4"))
         self.assertEqual(added["bucket"], "GOPR_bucket_1")
         # 无 motion 记录且总长未知 -> 回退 0.0 / 3.0
         self.assertAlmostEqual(added["source_start_sec"], 0.0, places=3)
         self.assertAlmostEqual(added["source_duration_sec"], 3.0, places=3)
+
+
+    def test_independent_backup_track_shifts_with_v1_reflow_not_as_overlay(self) -> None:
+        plan = _plan(
+            tracks=[
+                _track("main", [_seg("clip0.mp4", 1.2, 2.5, 0.0, name="采访")]),
+                _track(
+                    "backup_pool",
+                    [
+                        _seg(
+                            "pool.mp4",
+                            0.0,
+                            3.0,
+                            5.0,
+                            role="backup_pool",
+                            mute=True,
+                            note="独立备选",
+                        )
+                    ],
+                    role="backup_pool",
+                ),
+            ],
+            export_range={"start_sec": 0.0, "duration_sec": 2.5},
+        )
+        asr_report = {
+            "path": "clip0.mp4",
+            "duration": 20.0,
+            "segments": [
+                {
+                    "words": [
+                        {"word": "大家", "start_sec": 1.0, "end_sec": 1.4},
+                        {"word": "那么", "start_sec": 3.5, "end_sec": 4.0},
+                    ],
+                    "word_gaps": [{"valley_sec": 4.1}],
+                    "snapped_start_sec": 0.9,
+                }
+            ],
+            "word_gaps": [{"valley_sec": 0.9}],
+        }
+        snapped, receipt = snap_edit_plan(plan, asr_reports=[asr_report])
+        self.assertEqual(len(snapped["video_tracks"][0]["segments"]), 1)
+        pool_seg = snapped["video_tracks"][1]["segments"][0]
+        self.assertAlmostEqual(pool_seg["target_start_sec"], 5.7, places=3)
+        self.assertEqual(receipt["asr"]["v2_shifted"], 0)
+        self.assertAlmostEqual(receipt["asr"]["backups_shifted_sec"], 0.7, places=3)
+        self._assert_valid(snapped)
 
 
 # ============================================================ 防覆盖 / CLI / 标准库

@@ -7,6 +7,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
+import json
 import sys
 import tempfile
 import unittest
@@ -599,6 +603,440 @@ class ShortPauseSentenceSnapTests(unittest.TestCase):
             self.assertNotIn("snapped_start_sec", seg)
             self.assertNotIn("word_gaps", seg)
             self.assertIn("words", seg)
+
+
+class BatchOutDirTests(unittest.TestCase):
+    def test_transcribe_batch_chinese_paths_and_utf8_no_bom(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src1 = root / "目录甲" / "第一段.mp4"
+            src2 = root / "目录乙" / "第二段.mp4"
+            src1.parent.mkdir(parents=True)
+            src2.parent.mkdir(parents=True)
+            src1.write_bytes(b"a")
+            src2.write_bytes(b"b")
+            out_dir = root / "输出" / "批量"
+
+            def fake_transcribe(source, **kwargs):
+                return {
+                    "source": str(source),
+                    "segments": [
+                        {"start": 0.0, "end": 1.0, "text": Path(source).stem}
+                    ],
+                    "cached": False,
+                }
+
+            with mock.patch.object(asr, "transcribe", side_effect=fake_transcribe):
+                summary = asr.transcribe_batch([src1, src2], out_dir)
+
+            self.assertEqual(summary["out_dir"], str(out_dir))
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["succeeded"], 2)
+            self.assertEqual(summary["failed"], 0)
+            paths = [Path(item["out_path"]) for item in summary["items"]]
+            self.assertEqual(
+                [p.name for p in paths], ["asr_第一段.json", "asr_第二段.json"]
+            )
+            for path in paths:
+                raw = path.read_bytes()
+                self.assertFalse(raw.startswith(b"\xef\xbb\xbf"))
+                self.assertNotIn(b"\r\n", raw)
+                payload = json.loads(raw.decode("utf-8"))
+                self.assertEqual(
+                    payload["segments"][0]["text"], path.stem.replace("asr_", "")
+                )
+            for item in summary["items"]:
+                self.assertEqual(item["segment_count"], 1)
+                self.assertIsNone(item["error"])
+                self.assertFalse(item["cached"])
+
+    def test_duplicate_stems_get_stable_suffix_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_a = root / "a" / "clip.mp4"
+            src_b = root / "b" / "clip.mp4"
+            src_a.parent.mkdir(parents=True)
+            src_b.parent.mkdir(parents=True)
+            src_a.write_bytes(b"aaa")
+            src_b.write_bytes(b"bbb")
+            out_dir = root / "out"
+
+            def fake_transcribe(source, **kwargs):
+                return {
+                    "source": str(source),
+                    "segments": [
+                        {"start": 0.0, "end": 1.0, "text": str(source)}
+                    ],
+                    "cached": False,
+                }
+
+            with mock.patch.object(asr, "transcribe", side_effect=fake_transcribe):
+                first = asr.transcribe_batch([src_a, src_b], out_dir)
+            first_paths = [Path(item["out_path"]) for item in first["items"]]
+            self.assertEqual(len(set(first_paths)), 2)
+            for path in first_paths:
+                self.assertTrue(path.is_file())
+            texts = [
+                json.loads(p.read_text(encoding="utf-8"))["segments"][0]["text"]
+                for p in first_paths
+            ]
+            self.assertEqual(texts, [str(src_a), str(src_b)])
+
+            # 再次运行同名冲突派生保持稳定
+            with mock.patch.object(asr, "transcribe", side_effect=fake_transcribe):
+                second = asr.transcribe_batch([src_a, src_b], out_dir)
+            self.assertEqual(
+                [item["out_path"] for item in second["items"]],
+                [str(p) for p in first_paths],
+            )
+
+    def test_cli_multi_file_out_and_out_dir_mutual_exclusion(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                asr.main(["a.mp4", "b.mp4", "--out", "result.json"])
+            with self.assertRaises(SystemExit):
+                asr.main(["a.mp4", "b.mp4"])
+            with self.assertRaises(SystemExit):
+                asr.main(["a.mp4", "--out", "x.json", "--out-dir", "out"])
+
+    def test_cli_out_dir_batch_success_and_failure_exit_codes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_ok = root / "第一段.mp4"
+            src_bad = root / "第二段.mp4"
+            src_ok.write_bytes(b"1")
+            src_bad.write_bytes(b"2")
+            out_dir = root / "批量输出"
+
+            def fake_transcribe(source, **kwargs):
+                if Path(source).name == "第二段.mp4":
+                    raise asr._common.BrainError("模拟转写失败")
+                return {
+                    "segments": [{"start": 0.0, "end": 1.0, "text": "你好"}],
+                    "cached": False,
+                }
+
+            with mock.patch.object(
+                asr, "transcribe", side_effect=fake_transcribe
+            ), contextlib.redirect_stdout(io.StringIO()) as buf:
+                code = asr.main(
+                    [str(src_ok), str(src_bad), "--out-dir", str(out_dir), "--json"]
+                )
+            self.assertEqual(code, 1)
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary["total"], 2)
+            self.assertEqual(summary["succeeded"], 1)
+            self.assertEqual(summary["failed"], 1)
+            self.assertTrue((out_dir / "asr_第一段.json").is_file())
+            self.assertFalse((out_dir / "asr_第二段.json").exists())
+            failed = [item for item in summary["items"] if item["error"]]
+            self.assertEqual(len(failed), 1)
+            self.assertIn("模拟转写失败", failed[0]["error"])
+
+            with mock.patch.object(
+                asr, "transcribe", side_effect=fake_transcribe
+            ), contextlib.redirect_stdout(io.StringIO()):
+                code_ok = asr.main([str(src_ok), "--out-dir", str(out_dir)])
+            self.assertEqual(code_ok, 0)
+
+
+class InitialPromptTests(unittest.TestCase):
+    def test_norm_initial_prompt(self):
+        self.assertIsNone(asr._norm_initial_prompt(None))
+        self.assertIsNone(asr._norm_initial_prompt(""))
+        self.assertIsNone(asr._norm_initial_prompt("   "))
+        self.assertEqual(asr._norm_initial_prompt("  剪映, CapCut "), "剪映, CapCut")
+
+    def test_cache_path_backward_compatible_and_isolated(self):
+        src = Path("clip.mp4")
+        base = asr.cache_path_for(src, cache_dir="cache")
+        self.assertEqual(
+            base, asr.cache_path_for(src, cache_dir="cache", initial_prompt=None)
+        )
+        self.assertEqual(
+            base, asr.cache_path_for(src, cache_dir="cache", initial_prompt="   ")
+        )
+        payload = {
+            "version": asr.CACHE_VERSION,
+            "source": asr._norm_source(src),
+            "model": asr.DEFAULT_MODEL,
+            "language": "zh",
+            "simplified": False,
+            "clean_fillers": True,
+            "start": None,
+            "end": None,
+        }
+        digest = hashlib.sha1(
+            json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:20]
+        self.assertEqual(base, Path("cache") / f"asr_base_{digest}.json")
+
+        prompt_a = asr.cache_path_for(src, cache_dir="cache", initial_prompt="剪映")
+        prompt_b = asr.cache_path_for(src, cache_dir="cache", initial_prompt="CapCut")
+        self.assertNotEqual(prompt_a, base)
+        self.assertNotEqual(prompt_a, prompt_b)
+        self.assertEqual(
+            prompt_a,
+            asr.cache_path_for(src, cache_dir="cache", initial_prompt=" 剪映 "),
+        )
+
+    def test_transcribe_passes_prompt_and_isolates_cache(self):
+        sr = asr.DEFAULT_SR
+        audio = np.ones(sr * 2, dtype=np.float32)
+        calls = []
+
+        class PromptModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append(dict(kwargs))
+                return (
+                    [SimpleNamespace(start=0.0, end=1.0, text="剪映转写")],
+                    {"language": "zh"},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"dummy")
+            cache_dir = Path(tmp) / "cache"
+            common = dict(
+                model="base",
+                language="zh",
+                simplified=False,
+                clean_fillers=False,
+                cache_dir=cache_dir,
+            )
+            with mock.patch.object(asr, "decode_pcm", return_value=audio):
+                first = asr.transcribe(
+                    source,
+                    initial_prompt="剪映",
+                    model_loader=lambda name, **kw: PromptModel(),
+                    **common,
+                )
+                self.assertFalse(first["cached"])
+                self.assertEqual(first["initial_prompt"], "剪映")
+                self.assertEqual(calls[0]["initial_prompt"], "剪映")
+
+                second = asr.transcribe(
+                    source,
+                    initial_prompt="剪映",
+                    model_loader=lambda name, **kw: PromptModel(),
+                    **common,
+                )
+                self.assertTrue(second["cached"])
+                self.assertEqual(second["initial_prompt"], "剪映")
+                self.assertEqual(len(calls), 1)
+
+                plain = asr.transcribe(
+                    source,
+                    model_loader=lambda name, **kw: PromptModel(),
+                    **common,
+                )
+                self.assertFalse(plain["cached"])
+                self.assertNotIn("initial_prompt", plain)
+                self.assertNotIn("initial_prompt", calls[-1])
+
+                other = asr.transcribe(
+                    source,
+                    initial_prompt="CapCut",
+                    model_loader=lambda name, **kw: PromptModel(),
+                    **common,
+                )
+                self.assertFalse(other["cached"])
+                self.assertEqual(calls[-1]["initial_prompt"], "CapCut")
+                self.assertEqual(len(calls), 3)
+
+                # 旧缓存（无 initial_prompt 字段）只匹配 initial_prompt=None
+                old_cache = asr.cache_path_for(
+                    source,
+                    model="base",
+                    language="zh",
+                    simplified=False,
+                    clean_fillers=False,
+                    cache_dir=cache_dir,
+                )
+                asr.write_cache(
+                    old_cache,
+                    source,
+                    [{"start": 0.0, "end": 1.0, "text": "旧缓存"}],
+                    model="base",
+                    language="zh",
+                    simplified=False,
+                    clean_fillers=False,
+                )
+                stored = json.loads(old_cache.read_text(encoding="utf-8"))
+                self.assertNotIn("initial_prompt", stored)
+                self.assertIsNotNone(
+                    asr.read_cache(
+                        old_cache,
+                        source,
+                        model="base",
+                        language="zh",
+                        simplified=False,
+                        clean_fillers=False,
+                    )
+                )
+                self.assertIsNone(
+                    asr.read_cache(
+                        old_cache,
+                        source,
+                        model="base",
+                        language="zh",
+                        simplified=False,
+                        clean_fillers=False,
+                        initial_prompt="剪映",
+                    )
+                )
+
+    def test_model_without_initial_prompt_kwarg_falls_back(self):
+        sr = asr.DEFAULT_SR
+        audio = np.ones(sr, dtype=np.float32)
+        calls = []
+
+        class StrictModel:
+            def transcribe(self, audio, language=None, vad_filter=False):
+                calls.append({"language": language, "vad_filter": vad_filter})
+                return (
+                    [{"start": 0.0, "end": 0.5, "text": "回退成功"}],
+                    {"language": "zh"},
+                )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"dummy")
+            with mock.patch.object(asr, "decode_pcm", return_value=audio):
+                result = asr.transcribe(
+                    source,
+                    simplified=False,
+                    clean_fillers=False,
+                    cache_dir=Path(tmp) / "cache",
+                    model_loader=lambda name, **kw: StrictModel(),
+                    initial_prompt="剪映",
+                )
+        self.assertEqual([s["text"] for s in result["segments"]], ["回退成功"])
+        self.assertEqual(result["initial_prompt"], "剪映")
+        self.assertEqual(len(calls), 1)
+
+    def test_cli_initial_prompt_forwarding(self):
+        parser = asr.build_parser()
+        args = parser.parse_args(["clip.mp4", "--initial-prompt", "剪映"])
+        self.assertEqual(args.initial_prompt, "剪映")
+
+        captured = {}
+
+        def fake_transcribe(source, **kwargs):
+            captured.update(kwargs)
+            return {"segments": []}
+
+        with mock.patch.object(
+            asr, "transcribe", side_effect=fake_transcribe
+        ), contextlib.redirect_stdout(io.StringIO()):
+            code = asr.main(["clip.mp4", "--initial-prompt", "剪映", "--plain"])
+        self.assertEqual(code, 0)
+        self.assertEqual(captured["initial_prompt"], "剪映")
+
+
+class SilenceHallucinationTests(unittest.TestCase):
+    def _audio(self, duration=10.0, speech=((3.0, 5.0), (6.0, 8.0))):
+        sr = asr.DEFAULT_SR
+        samples = np.zeros((int(sr * duration),), dtype=np.float32)
+        for start, end in speech:
+            samples[int(start * sr) : int(end * sr)] = 0.5
+        return samples
+
+    def test_filter_removes_leading_silence_hallucination(self):
+        audio = self._audio()
+        segments = [
+            SimpleNamespace(start=0.0, end=2.5, text="谢谢观看"),
+            SimpleNamespace(start=3.0, end=5.0, text="正常说话"),
+            SimpleNamespace(start=6.0, end=8.0, text="继续说话"),
+        ]
+        kept = asr.filter_silence_hallucinations(segments, audio, asr.DEFAULT_SR)
+        self.assertEqual([s.text for s in kept], ["正常说话", "继续说话"])
+
+    def test_filter_keeps_out_of_range_and_low_volume_speech(self):
+        sr = asr.DEFAULT_SR
+        short = np.zeros((sr // 2,), dtype=np.float32)
+        kept_short = asr.filter_silence_hallucinations(
+            [SimpleNamespace(start=10.0, end=12.0, text="越界保留")], short, sr
+        )
+        self.assertEqual(len(kept_short), 1)
+
+        # 低音量人声（幅值 0.01）高于绝对门限，应保留；静音段仍被滤除
+        quiet = self._audio(speech=((1.0, 2.0),)) * 0.02
+        kept_quiet = asr.filter_silence_hallucinations(
+            [
+                SimpleNamespace(start=0.0, end=1.0, text="静音幻觉"),
+                SimpleNamespace(start=1.0, end=2.0, text="小声说话"),
+            ],
+            quiet,
+            sr,
+        )
+        self.assertEqual([s.text for s in kept_quiet], ["小声说话"])
+
+    def test_transcribe_filters_silence_only_when_vad_enabled(self):
+        audio = self._audio()
+        raw = [
+            SimpleNamespace(start=0.0, end=2.5, text="谢谢观看"),
+            SimpleNamespace(start=3.0, end=5.0, text="你好"),
+            SimpleNamespace(start=6.0, end=8.0, text="世界"),
+        ]
+
+        class FakeModel:
+            def transcribe(self, audio, **kwargs):
+                return SimpleNamespace(segments=raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"dummy")
+            with mock.patch.object(asr, "decode_pcm", return_value=audio):
+                vad_on = asr.transcribe(
+                    source,
+                    simplified=False,
+                    clean_fillers=False,
+                    cache_dir=Path(tmp) / "cache_on",
+                    model_loader=lambda name, **kw: FakeModel(),
+                )
+                vad_off = asr.transcribe(
+                    source,
+                    simplified=False,
+                    clean_fillers=False,
+                    cache_dir=Path(tmp) / "cache_off",
+                    model_loader=lambda name, **kw: FakeModel(),
+                    use_vad=False,
+                )
+        self.assertEqual([s["text"] for s in vad_on["segments"]], ["你好", "世界"])
+        self.assertEqual(
+            [s["text"] for s in vad_off["segments"]], ["谢谢观看", "你好", "世界"]
+        )
+
+    def test_vad_dependency_error_falls_back_and_filters_silence(self):
+        audio = self._audio()
+        raw = [
+            SimpleNamespace(start=0.0, end=2.5, text="幻觉文本"),
+            SimpleNamespace(start=3.0, end=5.0, text="正常语音"),
+        ]
+        calls = []
+
+        class VadBrokenModel:
+            def transcribe(self, audio, **kwargs):
+                calls.append(dict(kwargs))
+                if kwargs.get("vad_filter"):
+                    raise RuntimeError("onnxruntime missing")
+                return SimpleNamespace(segments=raw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "clip.mp4"
+            source.write_bytes(b"dummy")
+            with mock.patch.object(asr, "decode_pcm", return_value=audio):
+                result = asr.transcribe(
+                    source,
+                    simplified=False,
+                    clean_fillers=False,
+                    cache_dir=Path(tmp) / "cache",
+                    model_loader=lambda name, **kw: VadBrokenModel(),
+                )
+        self.assertTrue(calls[0]["vad_filter"])
+        self.assertFalse(calls[-1]["vad_filter"])
+        self.assertEqual([s["text"] for s in result["segments"]], ["正常语音"])
 
 
 if __name__ == "__main__":

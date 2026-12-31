@@ -651,5 +651,117 @@ class TestPlanReportWarnings(unittest.TestCase):
         )
 
 
+    def _rhythm_segment(
+        self, target_start_sec: float, duration_sec: float, **extra: object
+    ) -> dict:
+        duration_us = int(round(duration_sec * 1_000_000))
+        segment = {
+            "path": "clip.mp4",
+            "source_start_us": 0,
+            "source_duration_us": duration_us,
+            "target_start_us": int(round(target_start_sec * 1_000_000)),
+            "target_duration_us": duration_us,
+        }
+        segment.update(extra)
+        return segment
+
+    def _rhythm_plan(self, main_segments: list[dict], broll_segments: list[dict]) -> dict:
+        tracks: list[dict] = [{"name": "main", "segments": main_segments}]
+        if broll_segments:
+            tracks.append({"name": "V2_Broll", "segments": broll_segments})
+        return {
+            "schema_version": "1.0",
+            "draft_name": "节奏质检测试",
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 30,
+            "video_tracks": tracks,
+            "subtitles": [],
+        }
+
+    def test_aroll_long_uncovered_and_low_broll_coverage_warn(self) -> None:
+        main_segments = [
+            self._rhythm_segment(index * 2.0, 2.0) for index in range(6)
+        ]
+        main_segments.append(self._rhythm_segment(12.0, 0.76))
+        main_segments.append(self._rhythm_segment(13.0, 3.0))
+        plan = self._rhythm_plan(
+            main_segments,
+            [self._rhythm_segment(13.0, 3.0, mute=True)],
+        )
+        result = self._validate(plan)
+        self.assertTrue(result.ok, result.errors)
+        joined = "\n".join(result.warnings)
+        self.assertIn("采访区纯露脸空窗提示", joined)
+        self.assertIn("0.00s–12.76s（12.76s）", joined)
+        self.assertIn("采访区 B-roll 覆盖率偏低提示", joined)
+        self.assertIn("15.76s", joined)
+        self.assertIn("19.0%", joined)
+
+    def test_aroll_flash_face_sandwiched_and_head_cut_warn(self) -> None:
+        advice = "建议将后段 B-roll 向前推合覆盖，或拉宽露脸至 >= 3.5s 完整建立"
+        sandwiched_plan = self._rhythm_plan(
+            [self._rhythm_segment(0.0, 5.0)],
+            [
+                self._rhythm_segment(0.0, 2.0, mute=True),
+                self._rhythm_segment(3.18, 1.82, mute=True),
+            ],
+        )
+        result = self._validate(sandwiched_plan)
+        self.assertTrue(result.ok, result.errors)
+        joined = "\n".join(result.warnings)
+        self.assertIn("A-roll 极短闪脸提示", joined)
+        self.assertIn("2.00s–3.18s（1.18s）", joined)
+        self.assertIn(advice, joined)
+
+        head_cut_plan = self._rhythm_plan(
+            [
+                self._rhythm_segment(0.0, 3.0),
+                self._rhythm_segment(3.0, 5.0),
+            ],
+            [self._rhythm_segment(4.5, 3.5, mute=True)],
+        )
+        head_result = self._validate(head_cut_plan)
+        self.assertTrue(head_result.ok, head_result.errors)
+        head_joined = "\n".join(head_result.warnings)
+        self.assertIn("A-roll 极短闪脸提示", head_joined)
+        self.assertIn("3.00s–4.50s（1.50s）", head_joined)
+        self.assertIn(advice, head_joined)
+
+    def test_normal_rhythm_and_muted_v1_no_rhythm_warnings(self) -> None:
+        normal_plan = self._rhythm_plan(
+            [
+                self._rhythm_segment(0.0, 4.0),
+                self._rhythm_segment(4.0, 4.0),
+                self._rhythm_segment(8.0, 4.0),
+            ],
+            [
+                self._rhythm_segment(0.0, 4.0, mute=True),
+                self._rhythm_segment(4.0, 4.0, mute=True),
+                self._rhythm_segment(8.0, 2.0, mute=True),
+            ],
+        )
+        result = self._validate(normal_plan)
+        self.assertTrue(result.ok, result.errors)
+        joined = "\n".join(result.warnings)
+        self.assertNotIn("采访区纯露脸空窗提示", joined)
+        self.assertNotIn("采访区 B-roll 覆盖率偏低提示", joined)
+        self.assertNotIn("A-roll 极短闪脸提示", joined)
+
+        muted_plan = self._rhythm_plan(
+            [
+                self._rhythm_segment(0.0, 5.0, mute=True),
+                self._rhythm_segment(5.0, 5.0, mute=True),
+                self._rhythm_segment(10.0, 5.0, mute=True),
+            ],
+            [],
+        )
+        muted_result = self._validate(muted_plan)
+        self.assertTrue(muted_result.ok, muted_result.errors)
+        muted_joined = "\n".join(muted_result.warnings)
+        self.assertNotIn("采访区纯露脸空窗提示", muted_joined)
+        self.assertNotIn("采访区 B-roll 覆盖率偏低提示", muted_joined)
+        self.assertNotIn("A-roll 极短闪脸提示", muted_joined)
+
+
 if __name__ == "__main__":
     unittest.main()

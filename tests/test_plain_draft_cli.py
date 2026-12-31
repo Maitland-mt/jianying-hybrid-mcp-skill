@@ -430,5 +430,184 @@ class TestCliBuildReports(unittest.TestCase):
         self.assertEqual(payload["refinement_guidance"]["exposure"]["count"], 0)
 
 
+    def test_schema_text_and_json(self) -> None:
+        code, out, err = self._run_cli(["schema"])
+        self.assertEqual(code, 0, err)
+        for token in (
+            "volume_db",
+            "禁用 gain_db",
+            "audio_gain_db",
+            "auto_landscape_fill",
+            "export_range",
+            "互斥",
+            "backup_pool",
+            "visible: false",
+            "6.0",
+            "-0.78",
+            "10.0",
+            "-0.55",
+            "schema_version",
+        ):
+            self.assertIn(token, out)
+
+        code, out, err = self._run_cli(["schema", "--json"])
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["schema_version"], pm.SCHEMA_VERSION)
+        self.assertIn("volume_db", payload["segment_allowed_keys"])
+        self.assertNotIn("gain_db", payload["segment_allowed_keys"])
+        self.assertIn("auto_landscape_fill", payload["segment_allowed_keys"])
+        self.assertTrue(payload["export_range_rule"]["mutually_exclusive"])
+        self.assertEqual(
+            payload["export_range_rule"]["choose_one_of"],
+            [["duration_sec", "duration_us"], ["end_sec", "end_us"]],
+        )
+        conventions = "\n".join(payload["track_and_backup_conventions"])
+        self.assertIn("backup_pool", conventions)
+        self.assertIn("visible: false", conventions)
+        self.assertIn("V1", conventions)
+        self.assertIn("V2+", conventions)
+        self.assertEqual(
+            payload["subtitle_defaults"]["landscape_16_9"],
+            {"font_size": 6.0, "transform_y": -0.78},
+        )
+        self.assertEqual(
+            payload["subtitle_defaults"]["portrait_9_16"],
+            {"font_size": 10.0, "transform_y": -0.55},
+        )
+        self.assertEqual(
+            payload["subtitle_defaults"]["default_transform_y"],
+            pm.DEFAULT_SUBTITLE_TRANSFORM_Y,
+        )
+        example = payload["minimal_example"]
+        self.assertEqual(example["schema_version"], pm.SCHEMA_VERSION)
+        self.assertIn("video_tracks", example)
+        self.assertIn("subtitles", example)
+        self.assertIn("export_range", example)
+
+    def test_build_motion_report_excludes_hidden_and_backup_pool(self) -> None:
+        for name in ("main.mp4", "backup.mp4"):
+            path = self.tmp / name
+            path.write_bytes(b"fake-video-bytes")
+            self.infos[str(path.resolve())] = {
+                "duration_us": 5_000_000,
+                "width": 1080,
+                "height": 1920,
+                "has_audio": True,
+                "fps": 30.0,
+                "file_size_bytes": 16,
+            }
+
+        def seg(
+            path: str,
+            start_us: int,
+            duration_us: int,
+            target_start_us: int,
+            **extra: object,
+        ) -> dict:
+            segment = {
+                "path": path,
+                "source_start_us": start_us,
+                "source_duration_us": duration_us,
+                "target_start_us": target_start_us,
+            }
+            segment.update(extra)
+            return segment
+
+        plan = {
+            "schema_version": "1.0",
+            "draft_name": "隐藏备胎过滤草稿",
+            "canvas": {"width": 1080, "height": 1920},
+            "fps": 30,
+            "video_tracks": [
+                {
+                    "name": "main",
+                    "segments": [
+                        seg("main.mp4", 0, 1_000_000, 0, name="正片主镜"),
+                        seg(
+                            "backup.mp4", 0, 1_000_000, 1_000_000,
+                            name="同轨隐藏备胎", visible=False,
+                        ),
+                        seg(
+                            "backup.mp4", 0, 1_000_000, 2_000_000,
+                            name="右侧备选池",
+                        ),
+                    ],
+                },
+                {
+                    "name": "hidden_overlay",
+                    "visible": False,
+                    "segments": [
+                        seg("backup.mp4", 0, 1_000_000, 0, name="隐藏轨备胎")
+                    ],
+                },
+                {
+                    "name": "backup_pool",
+                    "role": "backup_pool",
+                    "segments": [
+                        seg("backup.mp4", 0, 1_000_000, 0, name="备选池轨片段")
+                    ],
+                },
+            ],
+            "subtitles": [],
+            "export_range": {"start_sec": 0, "duration_sec": 2},
+        }
+        plan_path = self._write_json("plan_hidden.json", plan)
+
+        def record(path: str, backlit: bool) -> dict:
+            return {
+                "path": path,
+                "duration": 5.0,
+                "skipped_long": False,
+                "skipped_excluded": False,
+                "stability_score": 80.0,
+                "backlit_underexposed": backlit,
+                "virtual_segments": [
+                    {
+                        "phase_type": "static",
+                        "start_sec": 0.0,
+                        "end_sec": 5.0,
+                        "safe_start_sec": 0.28,
+                        "safe_end_sec": 4.72,
+                        "exposure_rank": 1,
+                        "stability_score": 90.0,
+                        "is_complete_motion": False,
+                    }
+                ],
+            }
+
+        motion_path = self._write_json(
+            "motion_hidden.json",
+            {
+                "items": [
+                    record("main.mp4", False),
+                    record("backup.mp4", True),
+                ]
+            },
+        )
+        code, out, err = self._run_cli(
+            self._build_argv(
+                plan_path,
+                "hidden_filter_out",
+                extra=["--motion-report", str(motion_path)],
+            )
+        )
+        self.assertEqual(code, 0, err)
+        payload = json.loads(out)
+        self.assertIs(payload["ok"], True)
+        self.assertEqual(payload["pending_refinements"], [])
+        self.assertEqual(
+            payload["refinement_guidance"]["exposure"]["count"], 0
+        )
+        handoff = json.loads(
+            Path(payload["handoff_map_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(handoff["pending_refinements"], [])
+        self.assertEqual(
+            handoff["pending_refinements"], payload["pending_refinements"]
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

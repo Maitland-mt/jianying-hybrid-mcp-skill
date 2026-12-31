@@ -128,6 +128,15 @@ def _export_end(plan: dict[str, Any]) -> Optional[float]:
     return info["end"] if info else None
 
 
+def _is_backup_track(track: Any) -> bool:
+    if not isinstance(track, dict):
+        return False
+    if _role_key(track) in _BACKUP_ROLE_KEYS:
+        return True
+    name = track.get("name")
+    return isinstance(name, str) and name.strip().lower() == "backup_pool"
+
+
 def _is_backup_segment(seg: dict[str, Any], export_end: Optional[float]) -> bool:
     if not isinstance(seg, dict):
         return False
@@ -537,10 +546,11 @@ def _collect_backups(
         segments = track.get("segments")
         if not isinstance(segments, list):
             continue
+        track_is_backup = _is_backup_track(track)
         for seg in segments:
             if not isinstance(seg, dict):
                 continue
-            if _is_backup_segment(seg, export_end):
+            if track_is_backup or _is_backup_segment(seg, export_end):
                 backups.append((seg, _read_time(seg, "target_start", 0.0)))
     return backups
 
@@ -677,6 +687,8 @@ def _sync_overlay_segments(
         track = tracks[track_index]
         if not isinstance(track, dict):
             continue
+        if _is_backup_track(track):
+            continue
         segments = track.get("segments")
         if not isinstance(segments, list):
             continue
@@ -804,9 +816,14 @@ def _parse_motion_phases(
                 "phase_type": phase,
                 "lo": lo,
                 "hi": hi,
+                "raw_start": ps if ps is not None else lo,
+                "raw_end": pe if pe is not None else hi,
                 "safe_dur": safe_dur,
                 "stability_score": stab,
                 "exposure_rank": rank,
+                "direction_consistency": _num(item.get("direction_consistency")),
+                "direction_reversals": _num(item.get("direction_reversals")),
+                "is_complete_motion": bool(item.get("is_complete_motion")),
             }
         )
     return pure, oscillating
@@ -824,6 +841,69 @@ def _overlap_len(a_start: float, a_end: float, b_start: float, b_end: float) -> 
     return max(0.0, min(a_end, b_end) - max(a_start, b_start))
 
 
+def _is_high_consistency_pan(item: dict[str, Any]) -> bool:
+    if item.get("phase_type") not in {"slow_pan", "fast_pan"}:
+        return False
+    if item.get("is_complete_motion") is True:
+        return True
+    dc = item.get("direction_consistency")
+    dr = item.get("direction_reversals")
+    return dc is not None and dc >= 0.80 and dr is not None and dr <= 1
+
+
+def _is_protected_complete_pan(
+    src_start: float,
+    src_end: float,
+    pure: list[dict[str, Any]],
+    oscillating: list[tuple[float, float]],
+) -> bool:
+    orig_dur = src_end - src_start
+    if orig_dur <= 0 or not pure:
+        return False
+    osc_overlap = sum(
+        _overlap_len(src_start, src_end, os_, oe) for os_, oe in oscillating
+    )
+    if osc_overlap > 0.15 or osc_overlap >= 0.1 * orig_dur:
+        return False
+    has_pan = False
+    for item in pure:
+        if not _is_high_consistency_pan(item):
+            continue
+        raw_start = item.get("raw_start")
+        raw_end = item.get("raw_end")
+        if raw_start is None or raw_end is None:
+            raw_start, raw_end = item["lo"], item["hi"]
+        if _overlap_len(src_start, src_end, raw_start, raw_end) >= 0.5 - 1e-9:
+            has_pan = True
+            break
+    if not has_pan:
+        return False
+    intervals: list[tuple[float, float]] = []
+    for item in pure:
+        raw_start = item.get("raw_start")
+        raw_end = item.get("raw_end")
+        if raw_start is None or raw_end is None:
+            raw_start, raw_end = item["lo"], item["hi"]
+        lo = max(src_start, float(raw_start))
+        hi = min(src_end, float(raw_end))
+        if hi > lo:
+            intervals.append((lo, hi))
+    if not intervals:
+        return False
+    intervals.sort()
+    covered = 0.0
+    cur_s, cur_e = intervals[0]
+    for s, e in intervals[1:]:
+        if s <= cur_e + 1e-9:
+            if e > cur_e:
+                cur_e = e
+        else:
+            covered += cur_e - cur_s
+            cur_s, cur_e = s, e
+    covered += cur_e - cur_s
+    return covered >= 0.75 * orig_dur - 1e-9
+
+
 def _motion_plan_for_interval(
     src_start: float,
     src_end: float,
@@ -836,6 +916,8 @@ def _motion_plan_for_interval(
     for item in pure:
         if src_start >= item["lo"] - 0.02 and src_end <= item["hi"] + 0.02:
             return None
+    if _is_protected_complete_pan(src_start, src_end, pure, oscillating):
+        return None
     osc_overlap = sum(
         _overlap_len(src_start, src_end, os_, oe)
         for os_, oe in oscillating
@@ -1364,20 +1446,44 @@ def _fill_backup_pool(
 
     if not isinstance(tracks, list) or not tracks or not isinstance(tracks[0], dict):
         raise PlainDraftError("剪辑计划缺少第 1 条视频轨（video_tracks[0]），无法灌装右侧备选")
-    v1_segments = tracks[0].get("segments")
-    if not isinstance(v1_segments, list):
-        v1_segments = []
-        tracks[0]["segments"] = v1_segments
 
-    rightmost_end = 0.0
-    for seg in v1_segments:
-        if not isinstance(seg, dict):
+    backup_track: Optional[dict[str, Any]] = None
+    for track in tracks[1:]:
+        if _is_backup_track(track):
+            backup_track = track
+            break
+    if backup_track is None:
+        backup_track = {
+            "name": "backup_pool",
+            "role": "backup_pool",
+            "segments": [],
+        }
+        tracks.append(backup_track)
+    backup_segments = backup_track.get("segments")
+    if not isinstance(backup_segments, list):
+        backup_segments = []
+        backup_track["segments"] = backup_segments
+
+    rightmost_existing_backup_end = 0.0
+    for track in tracks:
+        if not isinstance(track, dict):
             continue
-        start = _read_time(seg, "target_start", 0.0)
-        dur = _read_time(seg, "target_duration", _read_time(seg, "source_duration", 0.0))
-        if start + dur > rightmost_end:
-            rightmost_end = start + dur
-    cursor = max(main_duration_sec, rightmost_end) + 5.0
+        segments = track.get("segments")
+        if not isinstance(segments, list):
+            continue
+        track_is_backup = _is_backup_track(track)
+        for seg in segments:
+            if not isinstance(seg, dict):
+                continue
+            if not track_is_backup and not _is_backup_segment(seg, export_end):
+                continue
+            start = _read_time(seg, "target_start", 0.0)
+            dur = _read_time(
+                seg, "target_duration", _read_time(seg, "source_duration", 0.0)
+            )
+            if start + dur > rightmost_existing_backup_end:
+                rightmost_existing_backup_end = start + dur
+    cursor = max(main_duration_sec, rightmost_existing_backup_end) + 5.0
 
     added: list[dict[str, Any]] = []
     for bucket_name, cand in selected:
@@ -1401,7 +1507,7 @@ def _fill_backup_pool(
             "bucket": bucket_name,
             "note": note,
         }
-        v1_segments.append(segment)
+        backup_segments.append(segment)
         added.append(
             {
                 "path": cand.get("path"),
@@ -1423,6 +1529,8 @@ def _fill_backup_pool(
             }
     result["added"] = added
     result["added_backup_count"] = len(added)
+    if added:
+        result["backup_track"] = backup_track.get("name")
     return result
 
 
@@ -1640,6 +1748,8 @@ def snap_edit_plan(
             if not isinstance(track, dict):
                 continue
             if track.get("visible") is False:
+                continue
+            if _is_backup_track(track):
                 continue
             segments = track.get("segments")
             if not isinstance(segments, list):

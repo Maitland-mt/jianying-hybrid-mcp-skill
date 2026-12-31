@@ -52,6 +52,13 @@ MAX_TRANSFORM = 2.0
 DEFAULT_SUBTITLE_TRANSFORM_Y = -0.78
 EPS = 0.015
 COVERAGE_THRESHOLD = 0.70
+AROLL_MAX_UNCOVERED_SEC = 9.0
+AROLL_LOW_COVERAGE_MIN_TOTAL_SEC = 15.0
+AROLL_LOW_COVERAGE_RATIO = 0.35
+AROLL_FLASH_FACE_MAX_SEC = 2.5
+AROLL_FLASH_FACE_MIN_SEC = 0.05
+_AROLL_MERGE_GAP_SEC = 0.05
+_AROLL_EDGE_TOLERANCE_SEC = 0.1
 
 _VIDEO_EXTENSIONS = frozenset(
     {
@@ -1200,6 +1207,208 @@ def _loudness_scope_warnings(
         )
 
 
+def _merge_time_ranges(
+    ranges: list[tuple[float, float]], *, gap: float = 0.0
+) -> list[tuple[float, float]]:
+    ordered = sorted(
+        (float(start), float(end))
+        for start, end in ranges
+        if float(end) > float(start)
+    )
+    merged: list[tuple[float, float]] = []
+    for start, end in ordered:
+        if merged and start <= merged[-1][1] + gap:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _subtract_time_ranges(
+    base_ranges: list[tuple[float, float]],
+    cut_ranges: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    result: list[tuple[float, float]] = []
+    for start, end in base_ranges:
+        cursor = start
+        for cut_start, cut_end in cut_ranges:
+            if cut_end <= cursor:
+                continue
+            if cut_start >= end:
+                break
+            if cut_start > cursor:
+                result.append((cursor, min(cut_start, end)))
+            cursor = max(cursor, cut_end)
+            if cursor >= end:
+                break
+        if cursor < end:
+            result.append((cursor, end))
+    return result
+
+
+def _aroll_broll_rhythm_warnings(
+    normalized_tracks: list[dict[str, Any]],
+    normalized_export_range: Optional[dict[str, Any]],
+    media_info: dict[str, dict[str, Any]],
+    warnings: list[str],
+) -> None:
+    """采访区 A-roll/B-roll 节奏质检（非阻塞，仅追加 warnings）。"""
+    if not isinstance(normalized_tracks, list) or not normalized_tracks:
+        return
+
+    export_bounds: Optional[tuple[float, float]] = None
+    if isinstance(normalized_export_range, dict):
+        er_start = _finite_number(normalized_export_range.get("start_us"))
+        er_dur = _finite_number(normalized_export_range.get("duration_us"))
+        if er_start is not None and er_start >= 0 and er_dur is not None and er_dur > 0:
+            export_bounds = (
+                er_start / 1_000_000.0,
+                (er_start + er_dur) / 1_000_000.0,
+            )
+
+    def _clip(start: float, end: float) -> Optional[tuple[float, float]]:
+        if export_bounds is not None:
+            start = max(start, export_bounds[0])
+            end = min(end, export_bounds[1])
+        if end - start <= 1e-9:
+            return None
+        return (start, end)
+
+    def _track_excluded(track: Any) -> bool:
+        if not isinstance(track, dict) or track.get("visible") is False:
+            return True
+        if _is_backup_role(track.get("role")):
+            return True
+        track_name = track.get("name")
+        if isinstance(track_name, str) and track_name.strip().lower() == "backup_pool":
+            return True
+        return False
+
+    def _segment_usable(track: Any, seg: Any) -> bool:
+        if _track_excluded(track):
+            return False
+        if not isinstance(seg, dict) or seg.get("visible") is False:
+            return False
+        if _is_backup_role(seg.get("role")):
+            return False
+        return True
+
+    def _segment_range(seg: dict[str, Any]) -> Optional[tuple[float, float]]:
+        start_us = seg.get("target_start_us")
+        dur_us = seg.get("target_duration_us")
+        if (
+            isinstance(start_us, bool)
+            or isinstance(dur_us, bool)
+            or not isinstance(start_us, int)
+            or not isinstance(dur_us, int)
+            or start_us < 0
+            or dur_us <= 0
+        ):
+            return None
+        start = start_us / 1_000_000.0
+        return _clip(start, start + dur_us / 1_000_000.0)
+
+    aroll_segments: list[tuple[float, float]] = []
+    main_track = normalized_tracks[0]
+    if not _track_excluded(main_track):
+        for seg in main_track.get("segments") or []:
+            if not _segment_usable(main_track, seg):
+                continue
+            if seg.get("mute") is True:
+                continue
+            volume_val = _finite_number(seg.get("volume", 1.0))
+            if volume_val is not None and volume_val <= 0.0:
+                continue
+            abs_path = seg.get("abs_path")
+            if isinstance(media_info, dict) and abs_path is not None:
+                meta = media_info.get(str(abs_path))
+                if isinstance(meta, dict) and meta.get("has_audio") is False:
+                    continue
+            clipped = _segment_range(seg)
+            if clipped is not None:
+                aroll_segments.append(clipped)
+
+    broll_ranges: list[tuple[float, float]] = []
+    for track in normalized_tracks[1:]:
+        if _track_excluded(track):
+            continue
+        for seg in track.get("segments") or []:
+            if not _segment_usable(track, seg):
+                continue
+            clipped = _segment_range(seg)
+            if clipped is not None:
+                broll_ranges.append(clipped)
+
+    if not aroll_segments:
+        return
+
+    aroll_merged = _merge_time_ranges(aroll_segments, gap=_AROLL_MERGE_GAP_SEC)
+    broll_merged = _merge_time_ranges(broll_ranges)
+    uncovered = _subtract_time_ranges(aroll_merged, broll_merged)
+
+    # 告警 1a：采访区超长纯露脸空窗
+    for start, end in uncovered:
+        duration = end - start
+        if duration > AROLL_MAX_UNCOVERED_SEC:
+            warnings.append(
+                "采访区纯露脸空窗提示：成片 {:.2f}s–{:.2f}s（{:.2f}s）连续无 V2 B-roll "
+                "遮挡，超过 {}s，建议补插关联 B-roll 画面保持视觉节奏。".format(
+                    start, end, duration, AROLL_MAX_UNCOVERED_SEC
+                )
+            )
+
+    # 告警 1b：整体 B-roll 覆盖偏低
+    total_aroll = sum(end - start for start, end in aroll_merged)
+    uncovered_total = sum(end - start for start, end in uncovered)
+    if total_aroll > 0 and total_aroll >= AROLL_LOW_COVERAGE_MIN_TOTAL_SEC:
+        covered_total = max(0.0, total_aroll - uncovered_total)
+        coverage = covered_total / total_aroll
+        if coverage < AROLL_LOW_COVERAGE_RATIO:
+            warnings.append(
+                "采访区 B-roll 覆盖率偏低提示：正片总有声 A-roll 时长 {:.2f}s，"
+                "V2+ B-roll 覆盖 {:.2f}s，覆盖率仅 {:.1f}%（低于 {:.0f}%），"
+                "建议在长段纯露脸采访中补插关联 B-roll 画面保持视觉节奏。".format(
+                    total_aroll,
+                    covered_total,
+                    coverage * 100.0,
+                    AROLL_LOW_COVERAGE_RATIO * 100.0,
+                )
+            )
+
+    # 告警 2：A-roll 极短闪脸
+    for seg_start, seg_end in aroll_segments:
+        parts = _subtract_time_ranges([(seg_start, seg_end)], broll_merged)
+        for u_start, u_end in parts:
+            duration = u_end - u_start
+            if not (
+                AROLL_FLASH_FACE_MIN_SEC < duration < AROLL_FLASH_FACE_MAX_SEC
+            ):
+                continue
+            prev_broll_end = any(
+                abs(u_start - b_end) <= _AROLL_EDGE_TOLERANCE_SEC
+                for _b_start, b_end in broll_merged
+            )
+            next_broll_start = any(
+                abs(u_end - b_start) <= _AROLL_EDGE_TOLERANCE_SEC
+                for b_start, _b_end in broll_merged
+            )
+            sandwiched = prev_broll_end and next_broll_start
+            head_cut = (
+                abs(u_start - seg_start) <= _AROLL_EDGE_TOLERANCE_SEC
+                and next_broll_start
+                and u_end < seg_end - _AROLL_EDGE_TOLERANCE_SEC
+            )
+            if sandwiched or head_cut:
+                warnings.append(
+                    "A-roll 极短闪脸提示：成片 {:.2f}s–{:.2f}s（{:.2f}s）纯露脸过短"
+                    "即被 B-roll 切走，建议将后段 B-roll 向前推合覆盖，"
+                    "或拉宽露脸至 >= 3.5s 完整建立。".format(
+                        u_start, u_end, duration
+                    )
+                )
+
+
 def _iter_asr_refs(ref: Any) -> list[Any]:
     """把单路径、路径列表或逗号分隔字符串展开为待加载项列表。"""
     if ref is None:
@@ -2237,14 +2446,16 @@ def validate_edit_plan(
                 errors,
             )
 
-            normalized_tracks.append(
-                {
-                    "name": track_name,
-                    "is_overlay": is_overlay,
-                    "visible": track_visible,
-                    "segments": normalized_segments,
-                }
-            )
+            normalized_track: dict[str, Any] = {
+                "name": track_name,
+                "is_overlay": is_overlay,
+                "visible": track_visible,
+                "segments": normalized_segments,
+            }
+            track_role_raw = track_raw.get("role")
+            if isinstance(track_role_raw, str) and track_role_raw.strip():
+                normalized_track["role"] = track_role_raw
+            normalized_tracks.append(normalized_track)
 
     # j) subtitles
     subtitles_raw = plan_doc.get("subtitles", _MISSING)
@@ -2655,6 +2866,9 @@ def validate_edit_plan(
         warnings=warnings,
     )
     _asr_cut_warnings(normalized_tracks, asr_docs, warnings)
+    _aroll_broll_rhythm_warnings(
+        normalized_tracks, normalized_export_range, media_info, warnings
+    )
 
     # (d) 运镜/运动衔接轻告警（非阻塞，绝不改变 ok=True）
     for track_index, track in enumerate(normalized_tracks):

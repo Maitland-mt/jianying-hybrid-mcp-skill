@@ -173,6 +173,181 @@ def _extract_creation_time(
     return None
 
 
+def _extract_camera_encoder(
+    fmt: Optional[dict[str, Any]],
+    primary_video: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """按 format.tags.encoder > primary_video.tags.encoder 读取编码器/设备串。"""
+
+    def _lookup(tags: Any) -> Optional[str]:
+        if not isinstance(tags, dict):
+            return None
+        normalized: dict[str, Any] = {}
+        for raw_key, raw_value in tags.items():
+            if isinstance(raw_key, str):
+                normalized.setdefault(raw_key.strip().lower(), raw_value)
+        if "encoder" not in normalized:
+            return None
+        value = normalized["encoder"]
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    fmt_tags = fmt.get("tags") if isinstance(fmt, dict) else None
+    result = _lookup(fmt_tags)
+    if result is not None:
+        return result
+    if isinstance(primary_video, dict):
+        return _lookup(primary_video.get("tags"))
+    return None
+
+
+_CAMERA_MODEL_KEYS = (
+    "com.apple.quicktime.model",
+    "model",
+    "camera_model",
+    "device_model",
+    "com.android.model",
+    "com.xiaomi.model",
+    "com.dji.model",
+)
+
+
+def _extract_camera_model(
+    fmt: Optional[dict[str, Any]],
+    primary_video: Optional[dict[str, Any]],
+) -> Optional[str]:
+    """按明确机型标签优先级读取机型；缺失或空串返回 None。"""
+
+    def _normalized(tags: Any) -> dict[str, Any]:
+        if not isinstance(tags, dict):
+            return {}
+        result: dict[str, Any] = {}
+        for raw_key, raw_value in tags.items():
+            if isinstance(raw_key, str):
+                result.setdefault(raw_key.strip().lower(), raw_value)
+        return result
+
+    fmt_tags = _normalized(fmt.get("tags") if isinstance(fmt, dict) else None)
+    video_tags = _normalized(
+        primary_video.get("tags") if isinstance(primary_video, dict) else None
+    )
+    for key in _CAMERA_MODEL_KEYS:
+        for tags in (fmt_tags, video_tags):
+            if key not in tags:
+                continue
+            value = tags[key]
+            if value is None:
+                continue
+            text = str(value).strip()
+            if text:
+                return text
+    return None
+
+
+_HANDHELD_DEVICE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        # 云台 / 运动相机
+        r"osmopocket",
+        r"osmo\s*pocket",
+        r"dji\s*pocket",
+        r"osmoaction",
+        r"osmo\s*action",
+        r"dji\s*action",
+        r"osmomobile",
+        r"osmo\s*mobile",
+        r"osmo360",
+        r"\bgopro\b",
+        r"\bhero\s*\d+",
+        r"\binsta360\b",
+        r"\bace\s*pro\b",
+        # 手机
+        r"\biphone\b",
+        r"\bipad\b",
+        r"\bpixel\b",
+        r"\bgalaxy\b",
+        r"\bxiaomi\b",
+        r"\bredmi\b",
+        r"\bhuawei\b",
+        r"\bhonor\b",
+        r"\boppo\b",
+        r"\bvivo\b",
+        r"\boneplus\b",
+        r"\brealme\b",
+        r"\bxperia\b",
+        # 常规地面相机
+        r"\bilce-",
+        r"\bzv-",
+        r"\bfx3\b",
+        r"\bfx30\b",
+        r"\beos\s",
+        r"\blumix\b",
+        r"\bfujifilm\b",
+        r"\bnikon\b",
+        r"\bblackmagic\b",
+    )
+)
+
+_DRONE_DEVICE_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"\bmavic\b",
+        r"\bdji\s*mini\b",
+        r"\bmini\s*(?:2|3|4|se)\b",
+        r"\bmini[234]\b",
+        r"\bdji\s*air\b",
+        r"\bair\s*[23]\b",
+        r"\bair[23]\b",
+        r"\bphantom\b",
+        r"\binspire\b",
+        r"\bavata\b",
+        r"\bdji\s*fpv\b",
+        r"\bdji\s*neo\b",
+        r"\bdji\s*flip\b",
+        r"\bmatrice\b",
+        r"\bskydio\b",
+        r"\bautel\s*evo\b",
+        r"\bevo\s*(?:lite|nano)\b",
+    )
+)
+
+
+def classify_camera_device_class(
+    camera_encoder: Optional[str],
+    camera_model: Optional[str],
+) -> str:
+    """依据明确机型/编码器标签归一化设备类别：handheld_ground / drone / unknown。"""
+    candidates = []
+    for value in (camera_model, camera_encoder):
+        if isinstance(value, str) and value.strip():
+            candidates.append(value.strip())
+    if not candidates:
+        return "unknown"
+    # 手持/地面设备优先，确保 DJI OsmoPocket / OsmoAction 绝不被误判为无人机
+    for text in candidates:
+        if any(pattern.search(text) for pattern in _HANDHELD_DEVICE_PATTERNS):
+            return "handheld_ground"
+    for text in candidates:
+        if any(pattern.search(text) for pattern in _DRONE_DEVICE_PATTERNS):
+            return "drone"
+    return "unknown"
+
+
+def _extract_camera_metadata(
+    fmt: Optional[dict[str, Any]],
+    primary_video: Optional[dict[str, Any]],
+    primary_audio: Optional[dict[str, Any]] = None,
+) -> tuple[Optional[str], Optional[str], str]:
+    """提取 (camera_encoder, camera_model, camera_device_class)。"""
+    del primary_audio  # 预留参数位，当前机型元数据仅来自容器与主视频流
+    encoder = _extract_camera_encoder(fmt, primary_video)
+    model = _extract_camera_model(fmt, primary_video)
+    device_class = classify_camera_device_class(encoder, model)
+    return encoder, model, device_class
+
+
 def _extract_rotation(stream: Optional[dict[str, Any]]) -> float:
     """从 side_data_list[].rotation 或 tags.rotate 读取原始旋转角（度）。"""
     if not isinstance(stream, dict):
@@ -311,6 +486,9 @@ def parse_probe_json(payload: dict[str, Any], path: Optional[PathLike] = None) -
             size_bytes = None
 
     creation_time = _extract_creation_time(fmt, primary_video, primary_audio)
+    camera_encoder, camera_model, camera_device_class = _extract_camera_metadata(
+        fmt, primary_video, primary_audio
+    )
 
     return {
         "path": str(path) if path is not None else "",
@@ -318,6 +496,9 @@ def parse_probe_json(payload: dict[str, Any], path: Optional[PathLike] = None) -
         "format_long_name": fmt.get("format_long_name"),
         "duration": duration,
         "creation_time": creation_time,
+        "camera_encoder": camera_encoder,
+        "camera_model": camera_model,
+        "camera_device_class": camera_device_class,
         "size_bytes": size_bytes,
         "bit_rate": _to_int(fmt.get("bit_rate")),
         "nb_streams": len(streams),
@@ -497,6 +678,9 @@ def build_media_index_payload(
                 "has_audio": bool(record.get("has_audio", False)),
                 "video_codec": record.get("video_codec"),
                 "audio_codec": record.get("audio_codec"),
+                "camera_encoder": record.get("camera_encoder"),
+                "camera_model": record.get("camera_model"),
+                "camera_device_class": record.get("camera_device_class") or "unknown",
             }
         )
     return {"dir": str(root_resolved), "count": len(entries), "files": entries}
@@ -642,6 +826,9 @@ def build_clip_manifest_payload(
                 "norm_path": norm_key,
                 "device_prefix": extract_device_prefix(Path(raw_path).name),
                 "creation_time": record.get("creation_time"),
+                "camera_encoder": record.get("camera_encoder"),
+                "camera_model": record.get("camera_model"),
+                "camera_device_class": record.get("camera_device_class") or "unknown",
                 "duration": record.get("duration"),
                 "width": record.get("width"),
                 "height": record.get("height"),

@@ -1064,6 +1064,7 @@ def collect_pending_refinements(
     tracks = normalized_plan.get("video_tracks")
     if not isinstance(tracks, list):
         return pending
+    export_range = normalized_plan.get("export_range")
     for track_index, track in enumerate(tracks):
         if not isinstance(track, dict):
             continue
@@ -1077,6 +1078,10 @@ def collect_pending_refinements(
             continue
         for seg_index, segment in enumerate(segments):
             if not isinstance(segment, dict):
+                continue
+            if not _is_segment_in_visible_export_zone(
+                track, segment, export_range
+            ):
                 continue
             reasons: list[str] = []
             if segment.get("needs_stabilize") is True:
@@ -1134,6 +1139,75 @@ def _handoff_as_int(value: Any, default: int = 0) -> int:
 
 def _handoff_sec(value_us: int) -> float:
     return round(float(value_us) / 1_000_000.0, 3)
+
+
+def _zone_time_us(obj: Any, base: str) -> Optional[int]:
+    """读取 {base}_us 或 {base}_sec 时间字段并统一换算为微秒。"""
+    if not isinstance(obj, dict):
+        return None
+    raw_us = obj.get("{}_us".format(base))
+    if isinstance(raw_us, int) and not isinstance(raw_us, bool):
+        return raw_us
+    raw_sec = obj.get("{}_sec".format(base))
+    if isinstance(raw_sec, (int, float)) and not isinstance(raw_sec, bool):
+        try:
+            number = float(raw_sec)
+        except (OverflowError, ValueError):
+            return None
+        if math.isfinite(number):
+            return int(round(number * 1_000_000.0))
+    return None
+
+
+def _is_segment_in_visible_export_zone(
+    track: Any,
+    segment: Any,
+    export_range: Any,
+) -> bool:
+    """判断片段是否属于正片可见导出选区（剔除隐藏轨/备胎/右侧备选池）。"""
+    if not isinstance(track, dict) or not isinstance(segment, dict):
+        return False
+    if track.get("visible") is False:
+        return False
+    if _handoff_role_is_backup(track.get("role")):
+        return False
+    track_name = track.get("name")
+    if isinstance(track_name, str) and track_name.strip().lower() == "backup_pool":
+        return False
+    if segment.get("visible") is False:
+        return False
+    if _handoff_role_is_backup(segment.get("role")):
+        return False
+    if isinstance(export_range, dict):
+        er_start = _zone_time_us(export_range, "start")
+        er_duration = _zone_time_us(export_range, "duration")
+        if er_duration is None:
+            er_end_raw = _zone_time_us(export_range, "end")
+            if (
+                er_start is not None
+                and er_end_raw is not None
+                and er_end_raw > er_start
+            ):
+                er_duration = er_end_raw - er_start
+        if (
+            er_start is not None
+            and er_start >= 0
+            and er_duration is not None
+            and er_duration > 0
+        ):
+            er_end = er_start + er_duration
+            seg_start = _zone_time_us(segment, "target_start")
+            if seg_start is None:
+                seg_start = 0
+            seg_duration = _zone_time_us(segment, "target_duration")
+            if seg_duration is None:
+                seg_duration = _zone_time_us(segment, "source_duration")
+            if seg_duration is None:
+                seg_duration = 0
+            seg_end = seg_start + seg_duration
+            if not (seg_start < er_end and seg_end > er_start):
+                return False
+    return True
 
 
 def build_handoff_map(

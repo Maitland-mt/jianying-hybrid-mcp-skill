@@ -23,6 +23,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1616,6 +1617,408 @@ class CacheParallelManifestTests(unittest.TestCase):
         self.assertEqual(captured["cache_dir"], "缓存目录")
         self.assertFalse(captured["use_cache"])
         self.assertEqual(captured["manifest_path"], "clip_manifest.json")
+
+
+class TimeoutAndSmoothPanTests(unittest.TestCase):
+    @staticmethod
+    def _make_dense_signal(index, phase, motion_value, dx=0.0, dy=0.0, fps=4.0):
+        return {
+            "index": index,
+            "time_sec": float(index) / fps,
+            "phase": phase,
+            "global_motion": motion_value,
+            "center_motion": motion_value,
+            "edge_motion": motion_value,
+            "motion_dx": dx,
+            "motion_dy": dy,
+            "ev": 0.0,
+            "median_luma": 118.0,
+            "clipped_white_ratio": 0.0,
+            "clipped_black_ratio": 0.0,
+            "center_contrast": 20.0,
+            "center_luma": 118.0,
+            "rb_ratio": 1.0,
+        }
+
+    def test_iter_decoded_frames_drains_large_stderr_without_deadlock(self):
+        width, height = 4, 2
+        frame_a = np.full((height, width, 3), 11, dtype=np.uint8)
+        frame_b = np.full((height, width, 3), 22, dtype=np.uint8)
+        raw = frame_a.tobytes() + frame_b.tobytes()
+        gate = threading.Event()
+
+        class _DrainingStderr:
+            def __init__(self, total_bytes, drained_event):
+                self.remaining = int(total_bytes)
+                self.drained_event = drained_event
+                self.lock = threading.Lock()
+
+            def read(self, size=-1):
+                with self.lock:
+                    if self.remaining <= 0:
+                        self.drained_event.set()
+                        return b""
+                    limit = size if isinstance(size, int) and size > 0 else 8192
+                    count = min(limit, self.remaining, 8192)
+                    self.remaining -= count
+                    if self.remaining <= 0:
+                        self.drained_event.set()
+                    return b"W" * count
+
+            def close(self):
+                pass
+
+        class _GatedStdout:
+            def __init__(self, data, gate_event):
+                self._bio = io.BytesIO(data)
+                self._gate = gate_event
+
+            def read(self, size=-1):
+                if not self._gate.wait(timeout=5.0):
+                    raise RuntimeError("stderr 未被并发排空，发生管道死锁")
+                return self._bio.read(size)
+
+            def close(self):
+                self._bio.close()
+
+        class _DrainPipe:
+            def __init__(self, stdout_stream, stderr_stream):
+                self.stdout = stdout_stream
+                self.stderr = stderr_stream
+                self.returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode
+
+            def kill(self):
+                self.returncode = -9
+
+        fake = _DrainPipe(
+            _GatedStdout(raw, gate), _DrainingStderr(512 * 1024, gate)
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "大stderr.mp4"
+            source.write_bytes(b"")
+            with mock.patch.object(motion.subprocess, "Popen", return_value=fake):
+                frames = list(
+                    motion.iter_decoded_frames(
+                        source, width, height, 4.0, ffmpeg="ffmpeg-test"
+                    )
+                )
+        self.assertEqual(len(frames), 2)
+        np.testing.assert_array_equal(frames[0], frame_a)
+        np.testing.assert_array_equal(frames[1], frame_b)
+        self.assertTrue(gate.is_set())
+
+    def test_iter_decoded_frames_timeout_kills_process_and_raises(self):
+        class _BlockingStdout:
+            def __init__(self):
+                self.unblocked = threading.Event()
+
+            def read(self, size=-1):
+                self.unblocked.wait(timeout=5.0)
+                return b""
+
+            def close(self):
+                pass
+
+        class _BlockingPipe:
+            def __init__(self):
+                self.stdout = _BlockingStdout()
+                self.stderr = io.BytesIO(b"")
+                self.returncode = None
+                self.killed = False
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                return self.returncode if self.returncode is not None else -9
+
+            def kill(self):
+                self.killed = True
+                self.returncode = -9
+                self.stdout.unblocked.set()
+
+        fake = _BlockingPipe()
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "超时.mp4"
+            source.write_bytes(b"")
+            with mock.patch.object(motion.subprocess, "Popen", return_value=fake):
+                with self.assertRaises(motion.MotionTimeoutError) as ctx:
+                    list(
+                        motion.iter_decoded_frames(
+                            source,
+                            4,
+                            2,
+                            4.0,
+                            ffmpeg="ffmpeg-test",
+                            timeout_sec=0.05,
+                        )
+                    )
+        self.assertTrue(fake.killed)
+        message = str(ctx.exception)
+        self.assertIn(str(source), message)
+        self.assertIn("0.05", message)
+        self.assertIsInstance(ctx.exception, motion.MotionError)
+
+        self.assertEqual(motion._resolve_file_timeout_sec(10.0, 120), 120.0)
+        self.assertIsNone(motion._resolve_file_timeout_sec(10.0, 0))
+        self.assertIsNone(motion._resolve_file_timeout_sec(10.0, -5))
+        self.assertEqual(motion._resolve_file_timeout_sec(10.0, None), 90.0)
+        self.assertEqual(motion._resolve_file_timeout_sec(30.0, None), 165.0)
+        self.assertEqual(motion._resolve_file_timeout_sec(1000.0, None), 360.0)
+        self.assertEqual(motion._resolve_file_timeout_sec(None, None), 180.0)
+
+    def test_analyze_dir_retries_timeout_single_thread_and_recovers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "a.mp4").write_bytes(b"a")
+            (root / "b.mp4").write_bytes(b"b")
+            calls = {}
+            timeout_values = []
+            lock = threading.Lock()
+
+            def fake_analyze(path, **kwargs):
+                name = Path(path).name
+                with lock:
+                    calls[name] = calls.get(name, 0) + 1
+                    attempt = calls[name]
+                    timeout_values.append(kwargs.get("file_timeout_sec"))
+                if name == "a.mp4" and attempt == 1:
+                    raise motion.MotionTimeoutError(path, 5.0)
+                return {
+                    "path": str(path),
+                    "exposure_ev": 0.0,
+                    "exposure_alert": None,
+                    "is_log_or_hdr": False,
+                    "needs_stabilize": False,
+                    "occlusion_suspected": False,
+                    "wb_drift_suspected": False,
+                    "stability": "stable",
+                    "stability_score": 90.0,
+                    "jitter_score": 0.1,
+                }
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                result = motion.analyze_dir(
+                    root, workers=2, use_cache=False, file_timeout_sec=5.0
+                )
+        self.assertEqual(calls.get("a.mp4"), 2)
+        self.assertEqual(calls.get("b.mp4"), 1)
+        by_name = {Path(v["path"]).name: v for v in result["videos"]}
+        self.assertNotIn("error", by_name["a.mp4"])
+        self.assertFalse(by_name["a.mp4"].get("timed_out"))
+        self.assertEqual(by_name["a.mp4"]["stability"], "stable")
+        self.assertEqual(result["summary"]["timeout_retry_count"], 1)
+        self.assertEqual(result["summary"]["timeout_failed_count"], 0)
+        self.assertEqual(result["summary"]["error_count"], 0)
+        self.assertEqual(result["file_timeout_sec"], 5.0)
+        self.assertTrue(timeout_values)
+        for value in timeout_values:
+            self.assertEqual(value, 5.0)
+
+    def test_analyze_dir_timeout_retry_failure_records_error_without_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "素材"
+            root.mkdir()
+            (root / "a.mp4").write_bytes(b"a")
+            (root / "b.mp4").write_bytes(b"b")
+            cache_dir = Path(tmp) / "cache"
+            calls = {}
+            lock = threading.Lock()
+
+            def fake_analyze(path, **kwargs):
+                name = Path(path).name
+                with lock:
+                    calls[name] = calls.get(name, 0) + 1
+                if name == "a.mp4":
+                    raise motion.MotionTimeoutError(path, 5.0)
+                return {
+                    "path": str(path),
+                    "exposure_ev": 0.0,
+                    "exposure_alert": None,
+                    "is_log_or_hdr": False,
+                    "needs_stabilize": False,
+                    "occlusion_suspected": False,
+                    "wb_drift_suspected": False,
+                    "stability": "stable",
+                    "stability_score": 90.0,
+                    "jitter_score": 0.1,
+                }
+
+            with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze):
+                result = motion.analyze_dir(
+                    root, workers=2, cache_dir=cache_dir, file_timeout_sec=5.0
+                )
+            cache_files = list(cache_dir.glob("motion_*.json"))
+        self.assertEqual(calls.get("a.mp4"), 2)
+        self.assertEqual(calls.get("b.mp4"), 1)
+        by_name = {Path(v["path"]).name: v for v in result["videos"]}
+        failed = by_name["a.mp4"]
+        self.assertTrue(failed.get("timed_out"))
+        self.assertIn("MotionTimeoutError", failed.get("error", ""))
+        self.assertIsNone(failed.get("stability"))
+        self.assertEqual(by_name["b.mp4"]["stability"], "stable")
+        self.assertEqual(result["summary"]["timeout_retry_count"], 1)
+        self.assertEqual(result["summary"]["timeout_failed_count"], 1)
+        self.assertEqual(result["summary"]["error_count"], 1)
+        self.assertEqual(len(cache_files), 1)
+        self.assertEqual(result["file_timeout_sec"], 5.0)
+
+    def test_default_workers_and_cli_file_timeout_passthrough(self):
+        self.assertEqual(motion.DEFAULT_WORKERS, 2)
+        fake_result = {
+            "path": "样片/中文.mp4",
+            "duration": 2.0,
+            "exposure_ev": 0.0,
+            "exposure_alert": None,
+            "virtual_segments": [],
+            "highlight_segments": [],
+            "stability": "stable",
+            "needs_stabilize": False,
+        }
+        captured_scan = {}
+
+        def fake_analyze_video(video, **kwargs):
+            captured_scan["video"] = video
+            captured_scan.update(kwargs)
+            return fake_result
+
+        with mock.patch.object(motion, "analyze_video", side_effect=fake_analyze_video):
+            with contextlib.redirect_stdout(io.StringIO()):
+                code = motion.main(["scan", "样片/中文.mp4", "--file-timeout-sec", "120"])
+        self.assertEqual(code, 0)
+        self.assertEqual(captured_scan["file_timeout_sec"], 120.0)
+
+        captured_dir = {}
+
+        def fake_analyze_dir(directory, **kwargs):
+            captured_dir["directory"] = directory
+            captured_dir.update(kwargs)
+            return {"directory": "样片", "video_count": 0, "summary": {}, "videos": []}
+
+        with mock.patch.object(motion, "analyze_dir", side_effect=fake_analyze_dir):
+            with contextlib.redirect_stdout(io.StringIO()):
+                dir_code = motion.main(["scan-dir", "样片", "--file-timeout-sec", "0"])
+        self.assertEqual(dir_code, 0)
+        self.assertEqual(captured_dir["file_timeout_sec"], 0.0)
+        self.assertEqual(captured_dir["workers"], 2)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            with self.assertRaises(SystemExit):
+                motion.main(["scan", "--help"])
+        self.assertIn("--file-timeout-sec", output.getvalue())
+
+    def test_smooth_unidirectional_fast_pan_not_false_positive(self):
+        # 平滑单向揭示摇镜：缓起/缓停 + 与速度成正比的近景视差残差
+        speeds = [1.5, 2.2, 3.0, 3.8, 4.4, 4.8, 4.9, 4.7, 4.2, 3.5, 2.8, 2.1]
+        smooth_signals = [
+            self._make_dense_signal(i, "fast_pan", speed, dx=4.0)
+            for i, speed in enumerate(speeds)
+        ]
+        smooth = motion.summarize_dense(smooth_signals, 4.0, duration=3.0)
+        self.assertEqual(len(smooth["virtual_segments"]), 1)
+        seg = smooth["virtual_segments"][0]
+        self.assertEqual(seg["phase_type"], "fast_pan")
+        self.assertGreaterEqual(seg["direction_consistency"], 0.85)
+        self.assertLessEqual(seg["direction_reversals"], 1)
+        self.assertGreater(seg["jitter_score"], 0.5)
+        self.assertGreaterEqual(seg["stability_score"], 70.0)
+        raw_score = motion._motion_stability_score(
+            seg["motion_magnitude"],
+            direction_consistency=seg["direction_consistency"],
+            jitter_score=seg["jitter_score"],
+            oscillating=False,
+        )
+        self.assertLess(raw_score, seg["stability_score"])
+
+        meta = {
+            "path": "摇镜.mp4",
+            "width": 3840,
+            "height": 2160,
+            "rotation": 0,
+            "duration": 3.0,
+            "color_transfer": "bt709",
+            "is_log_or_hdr": False,
+        }
+        sparse_ok = {
+            "stability": "moderate_shake",
+            "stability_score": 62.0,
+            "needs_stabilize": True,
+            "stability_reason": "moderate_high_frequency_shake",
+            "jitter_score": 1.1,
+            "trajectory_end": [42.0, 3.0],
+        }
+        combined = motion._combine_results(meta, smooth, sparse_ok, 4.0, 12.0)
+        self.assertEqual(combined["stability"], "stable")
+        self.assertFalse(combined["needs_stabilize"])
+        self.assertEqual(combined["stability_reason"], "smooth_unidirectional_pan")
+        self.assertGreaterEqual(combined["stability_score"], 75.0)
+
+        # 底线：高抖动（>=1.8）、原地抖动（累计位移不足）、oscillating 稠密段均不放行
+        high_jitter = dict(sparse_ok, jitter_score=1.9)
+        self.assertEqual(
+            motion._combine_results(meta, smooth, high_jitter, 4.0, 12.0)["stability"],
+            "moderate_shake",
+        )
+        in_place = dict(sparse_ok, trajectory_end=[2.0, 1.0])
+        self.assertEqual(
+            motion._combine_results(meta, smooth, in_place, 4.0, 12.0)["stability"],
+            "moderate_shake",
+        )
+        severe = dict(
+            sparse_ok,
+            stability="severe_blur_or_shake",
+            needs_stabilize=False,
+            stability_reason="severe_high_frequency_shake",
+        )
+        self.assertEqual(
+            motion._combine_results(meta, smooth, severe, 4.0, 12.0)["stability"],
+            "severe_blur_or_shake",
+        )
+
+        osc_signals = [
+            self._make_dense_signal(
+                i, "fast_pan", 3.2, dx=4.0 if i % 2 == 0 else -4.0
+            )
+            for i in range(12)
+        ]
+        osc_dense = motion.summarize_dense(osc_signals, 4.0, duration=3.0)
+        osc_seg = osc_dense["virtual_segments"][0]
+        self.assertEqual(osc_seg["phase_type"], "oscillating")
+        self.assertLess(osc_seg["stability_score"], 25.0)
+        osc_combined = motion._combine_results(meta, osc_dense, sparse_ok, 4.0, 12.0)
+        self.assertEqual(osc_combined["stability"], "moderate_shake")
+        self.assertTrue(osc_combined["needs_stabilize"])
+
+        static_dense = motion.summarize_dense(
+            [self._make_dense_signal(i, "static", 0.1) for i in range(12)],
+            4.0,
+            duration=3.0,
+        )
+        static_combined = motion._combine_results(meta, static_dense, sparse_ok, 4.0, 12.0)
+        self.assertEqual(static_combined["stability"], "moderate_shake")
+        self.assertTrue(static_combined["needs_stabilize"])
+
+        # 真实原地高频手抖仍严格检出
+        base = _textured_frame()
+        shake_frames = [
+            _shift_frame(
+                base,
+                1.5 * np.sin(2 * np.pi * 4.0 * i / 12.0),
+                0.75 * np.cos(2 * np.pi * 4.0 * i / 12.0),
+            )
+            for i in range(36)
+        ]
+        shake = motion.analyze_sparse_frames(shake_frames, fps=12.0)
+        self.assertEqual(shake["stability"], "moderate_shake")
+        self.assertTrue(shake["needs_stabilize"])
 
 
 if __name__ == "__main__":

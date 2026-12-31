@@ -41,17 +41,17 @@ def _rewrite_zip(
 class TestBundleMetadata(unittest.TestCase):
     def test_project_constants(self) -> None:
         self.assertEqual(bb.PROJECT_NAME, "jianying-hybrid-mcp-skill")
-        self.assertEqual(bb.PROJECT_VERSION, "0.3.1")
-        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.3.1-bundle.zip")
+        self.assertEqual(bb.PROJECT_VERSION, "0.3.2")
+        self.assertEqual(bb.DEFAULT_BUNDLE_FILENAME, "jianying-hybrid-mcp-skill-v0.3.2-bundle.zip")
         self.assertEqual(bb.default_bundle_filename(), bb.DEFAULT_BUNDLE_FILENAME)
-        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.3.1-bundle.zip")
+        self.assertEqual(bb.default_bundle_filename(), "jianying-hybrid-mcp-skill-v0.3.2-bundle.zip")
 
     def test_arg_parser_default_out(self) -> None:
         parser = bb.build_arg_parser()
         args = parser.parse_args([])
         self.assertEqual(args.out, bb.DEFAULT_BUNDLE_FILENAME)
         self.assertIn("jianying-hybrid-mcp-skill", parser.description or "")
-        self.assertIn("0.3.1", parser.description or "")
+        self.assertIn("0.3.2", parser.description or "")
 
 
 class TestShouldIncludeEntry(unittest.TestCase):

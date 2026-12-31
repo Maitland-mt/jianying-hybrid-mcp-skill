@@ -15,7 +15,13 @@
 - 可选静音谷底吸附（snap_silence，默认关闭）：基于本地音频 RMS 能量包络
   在词/句边界外侧微吸附静音谷底，按停顿 > 1.0s 切分并输出建议切点 cut_points；
 - CLI 支持 --model/--lang/--start/--end/--no-vad/--traditional/--keep-fillers/
-  --word-timestamps/--snap-silence/--json/--plain/--force/--warmup/--out。
+  --word-timestamps/--snap-silence/--json/--plain/--force/--warmup/--out/
+  --out-dir/--initial-prompt。
+- 支持多文件批量转写（--out-dir / transcribe_batch），自动派生 asr_<stem>.json
+  并对同名冲突追加稳定短哈希后缀，绝不互相覆盖；
+- 支持 initial_prompt 专有词透传并纳入缓存键隔离（为空时保持旧缓存路径兼容）；
+- 静音区防幻觉：VAD 依赖缺失时自动回退无 VAD 推理，并在启用 VAD 时按 RMS
+  能量门限滤除静音区凭空生成的幻觉段。
 """
 
 from __future__ import annotations
@@ -48,6 +54,8 @@ DEFAULT_MAX_SEGMENT_DUR = 6.0
 CACHE_DIR_ENV = "CAPCUT_ASR_CACHE_DIR"
 DEFAULT_CACHE_DIRNAME = ".capcut-skill"
 DEFAULT_CACHE_SUBDIR = "asr_cache"
+SILENCE_RMS_ABS_FLOOR = 0.003
+SILENCE_RMS_REL_RATIO = 0.06
 
 
 # ---------------------------------------------------------------- 音频解码
@@ -843,6 +851,90 @@ def _split_long(
     return segments
 
 
+def filter_silence_hallucinations(
+    segments: Sequence[Any],
+    samples: Any,
+    sr: int = DEFAULT_SR,
+    *,
+    abs_floor: float = SILENCE_RMS_ABS_FLOOR,
+    rel_ratio: float = SILENCE_RMS_REL_RATIO,
+) -> list[Any]:
+    """按本地音频 RMS 能量门限滤除静音区凭空生成的幻觉分段。
+
+    规则：
+    - 复用 ``compute_rms_envelope`` 计算整段音频的高分位活跃能量
+      ``clip_p95_rms``，门限为 ``max(abs_floor, clip_p95_rms * rel_ratio)``；
+      若全片能量低于 ``abs_floor``（全片静音）则仅按绝对门限过滤；
+    - 取每条分段相对时间 ``[start, end]`` 对应的音频切片，计算切片帧 RMS 的
+      高分位值 ``seg_p90_rms``，低于门限即判定为静音区幻觉段并滤除；
+    - 分段起止超出 ``samples`` 长度导致切片为空时保留该段，避免误删。
+    """
+    try:
+        import numpy as np
+    except ImportError as exc:  # pragma: no cover - 环境缺依赖时给出大白话提示
+        raise _common.BrainError(
+            "缺少 numpy，无法过滤静音区幻觉；请先执行：pip install numpy"
+        ) from exc
+
+    items = list(segments or [])
+    if not items:
+        return []
+
+    sr_f = float(sr)
+    if sr_f <= 0:
+        raise _common.BrainError(f"采样率必须大于 0：{sr}")
+
+    data = np.asarray(samples, dtype=np.float32).reshape(-1)
+    n = int(data.size)
+    if n <= 0:
+        return items
+
+    envelope = compute_rms_envelope(data, sr_f)
+    if envelope.size == 0:
+        return items
+
+    clip_p95_rms = float(np.percentile(envelope, 95))
+    floor = float(abs_floor)
+    if clip_p95_rms < floor:
+        threshold = floor
+    else:
+        threshold = max(floor, clip_p95_rms * float(rel_ratio))
+
+    kept: list[Any] = []
+    for seg in items:
+        try:
+            rel_start = float(_segment_field(seg, "start", 0.0) or 0.0)
+            rel_end = float(_segment_field(seg, "end", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            kept.append(seg)
+            continue
+        if not (math.isfinite(rel_start) and math.isfinite(rel_end)):
+            kept.append(seg)
+            continue
+        if rel_end < rel_start:
+            rel_start, rel_end = rel_end, rel_start
+
+        i0 = max(0, int(math.floor(rel_start * sr_f)))
+        i1 = min(n, int(math.ceil(rel_end * sr_f)))
+        if i1 <= i0:
+            kept.append(seg)
+            continue
+
+        seg_slice = data[i0:i1]
+        if seg_slice.size == 0:
+            kept.append(seg)
+            continue
+        seg_envelope = compute_rms_envelope(seg_slice, sr_f)
+        if seg_envelope.size == 0:
+            kept.append(seg)
+            continue
+        seg_p90_rms = float(np.percentile(seg_envelope, 90))
+        if seg_p90_rms < threshold:
+            continue
+        kept.append(seg)
+    return kept
+
+
 # ---------------------------------------------------------------- 缓存读写
 
 
@@ -853,6 +945,13 @@ def _norm_language(language: Optional[str]) -> Optional[str]:
     if not value or value.lower() in {"auto", "none"}:
         return None
     return value.lower()
+
+
+def _norm_initial_prompt(prompt: Optional[str]) -> Optional[str]:
+    if prompt is None:
+        return None
+    value = str(prompt).strip()
+    return value or None
 
 
 def _norm_time(value: Optional[float]) -> Optional[float]:
@@ -890,6 +989,7 @@ def cache_path_for(
     cache_dir: Optional[PathLike] = None,
     word_timestamps: bool = False,
     snap_silence: bool = False,
+    initial_prompt: Optional[str] = None,
 ) -> Path:
     """根据源文件与全部转写参数生成稳定的缓存 JSON 路径。"""
     payload = {
@@ -906,6 +1006,9 @@ def cache_path_for(
         payload["word_timestamps"] = True
     if snap_silence:
         payload["snap_silence"] = True
+    norm_prompt = _norm_initial_prompt(initial_prompt)
+    if norm_prompt is not None:
+        payload["initial_prompt"] = norm_prompt
     serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     digest = hashlib.sha1(serialized.encode("utf-8")).hexdigest()[:20]
     safe_model = re.sub(r"[^0-9A-Za-z_-]+", "_", str(model)) or "model"
@@ -923,6 +1026,7 @@ def read_cache(
     start: Optional[float] = None,
     end: Optional[float] = None,
     word_timestamps: bool = False,
+    initial_prompt: Optional[str] = None,
 ) -> Optional[list[Segment]]:
     """读取缓存并严格校验一致性；全部通过返回 segments，否则返回 None。"""
     path = Path(cache_path)
@@ -972,6 +1076,12 @@ def read_cache(
             return None
         stored_word_ts = data.get("word_timestamps", False)
         if not isinstance(stored_word_ts, bool) or stored_word_ts is not bool(word_timestamps):
+            return None
+
+        stored_prompt = data.get("initial_prompt")
+        if stored_prompt is not None and not isinstance(stored_prompt, str):
+            return None
+        if _norm_initial_prompt(stored_prompt) != _norm_initial_prompt(initial_prompt):
             return None
 
         stored_start = data.get("start")
@@ -1097,6 +1207,7 @@ def write_cache(
     end: Optional[float] = None,
     extra: Optional[dict[str, Any]] = None,
     word_timestamps: bool = False,
+    initial_prompt: Optional[str] = None,
 ) -> Path:
     """写出转写缓存 JSON（UTF-8 无 BOM、LF），包含完整校验元数据。"""
     source_path = Path(source).expanduser()
@@ -1131,6 +1242,9 @@ def write_cache(
     }
     if word_timestamps:
         payload["word_timestamps"] = True
+    norm_prompt = _norm_initial_prompt(initial_prompt)
+    if norm_prompt is not None:
+        payload["initial_prompt"] = norm_prompt
     if extra:
         payload["extra"] = extra
     return _common.write_json(cache_path, payload)
@@ -1190,6 +1304,38 @@ def _load_model(model_loader: Optional[Callable[..., Any]], model_name: str) -> 
     return loader(model_name)
 
 
+def _is_vad_dependency_error(exc: Exception) -> bool:
+    if isinstance(exc, (ImportError, ModuleNotFoundError)):
+        return True
+    message = str(exc).lower()
+    return any(token in message for token in ("onnxruntime", "silero", "vad"))
+
+
+def _build_transcribe_choices(
+    language: Optional[str],
+    use_vad: bool,
+    word_timestamps: bool,
+    norm_prompt: Optional[str],
+) -> list[dict[str, Any]]:
+    choices: list[dict[str, Any]] = []
+    if word_timestamps:
+        choices.append(
+            {
+                "language": language,
+                "vad_filter": bool(use_vad),
+                "word_timestamps": True,
+            }
+        )
+        choices.append({"language": language, "word_timestamps": True})
+    choices.append({"language": language, "vad_filter": bool(use_vad)})
+    choices.append({"language": language})
+    choices.append({})
+    if norm_prompt is not None:
+        with_prompt = [dict(item, initial_prompt=norm_prompt) for item in choices]
+        return with_prompt + choices
+    return choices
+
+
 def _call_model_transcribe(
     model_obj: Any,
     audio: Any,
@@ -1197,29 +1343,32 @@ def _call_model_transcribe(
     use_vad: bool,
     *,
     word_timestamps: bool = False,
+    initial_prompt: Optional[str] = None,
 ) -> Any:
-    base_choices: list[dict[str, Any]] = [
-        {"language": language, "vad_filter": bool(use_vad)},
-        {"language": language},
-        {},
-    ]
-    if word_timestamps:
-        kwargs_choices = [
-            {
-                "language": language,
-                "vad_filter": bool(use_vad),
-                "word_timestamps": True,
-            },
-            {"language": language, "word_timestamps": True},
-        ] + base_choices
-    else:
-        kwargs_choices = base_choices
-    last_error: Optional[TypeError] = None
-    for kwargs in kwargs_choices:
-        try:
-            return model_obj.transcribe(audio, **kwargs)
-        except TypeError as exc:
-            last_error = exc
+    norm_prompt = _norm_initial_prompt(initial_prompt)
+    attempt_vad = bool(use_vad)
+    last_error: Optional[Exception] = None
+    while True:
+        choices = _build_transcribe_choices(
+            language, attempt_vad, word_timestamps, norm_prompt
+        )
+        vad_fallback_needed = False
+        for kwargs in choices:
+            try:
+                return model_obj.transcribe(audio, **kwargs)
+            except TypeError as exc:
+                last_error = exc
+                continue
+            except Exception as exc:
+                if kwargs.get("vad_filter") and _is_vad_dependency_error(exc):
+                    vad_fallback_needed = True
+                    last_error = exc
+                    break
+                raise
+        if vad_fallback_needed and attempt_vad:
+            attempt_vad = False
+            continue
+        break
     raise last_error if last_error is not None else RuntimeError("模型转写调用失败")
 
 
@@ -1369,6 +1518,7 @@ def _build_result(
     snapped_segments: Optional[list[Segment]] = None,
     word_gaps: Optional[list[Segment]] = None,
     sentence_summary: Optional[list[Segment]] = None,
+    initial_prompt: Optional[str] = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "source": str(Path(source).expanduser()),
@@ -1382,6 +1532,9 @@ def _build_result(
         "cached": bool(cached),
         "segments": segments,
     }
+    norm_prompt = _norm_initial_prompt(initial_prompt)
+    if norm_prompt is not None:
+        result["initial_prompt"] = norm_prompt
     if word_timestamps:
         result["word_timestamps"] = True
         result["segments"] = [
@@ -1547,6 +1700,7 @@ def transcribe(
     model_loader: Optional[Callable[..., Any]] = None,
     word_timestamps: bool = False,
     snap_silence: bool = False,
+    initial_prompt: Optional[str] = None,
 ) -> dict[str, Any]:
     """本地离线转写主入口：缓存命中直接复用，未命中才解码 + 推理并回写缓存。"""
     _ensure_hf_endpoint()
@@ -1572,6 +1726,7 @@ def transcribe(
     use_vad = bool(use_vad)
     word_ts = bool(word_timestamps)
     snap = bool(snap_silence)
+    norm_prompt = _norm_initial_prompt(initial_prompt)
 
     cache_file = cache_path_for(
         source_path,
@@ -1584,6 +1739,7 @@ def transcribe(
         cache_dir=cache_dir,
         word_timestamps=word_ts,
         snap_silence=snap,
+        initial_prompt=norm_prompt,
     )
 
     if not force:
@@ -1597,6 +1753,7 @@ def transcribe(
             start=start,
             end=end,
             word_timestamps=word_ts,
+            initial_prompt=norm_prompt,
         )
         if cached_segments is not None:
             cached_cut_points: Optional[list[Segment]] = None
@@ -1639,6 +1796,7 @@ def transcribe(
                 snapped_segments=cached_snapped,
                 word_gaps=cached_word_gaps,
                 sentence_summary=cached_sentence_summary,
+                initial_prompt=norm_prompt,
             )
 
     audio = decode_pcm(source_path, start=start, end=end, sr=DEFAULT_SR)
@@ -1654,10 +1812,19 @@ def transcribe(
         _warmup_model(model_obj, lang)
 
     result = _call_model_transcribe(
-        model_obj, audio, lang, use_vad, word_timestamps=word_ts
+        model_obj,
+        audio,
+        lang,
+        use_vad,
+        word_timestamps=word_ts,
+        initial_prompt=norm_prompt,
     )
     raw_segments, _info = _unwrap_transcribe_result(result)
     raw_segments = _consume_segments(raw_segments)
+    if use_vad:
+        raw_segments = filter_silence_hallucinations(
+            raw_segments, audio, DEFAULT_SR
+        )
 
     offset = start if start is not None else 0.0
     processed: list[Segment] = []
@@ -1731,6 +1898,7 @@ def transcribe(
             end=end,
             extra={"vad": use_vad, "audio_duration": round(audio_len / float(DEFAULT_SR), 3)},
             word_timestamps=word_ts,
+            initial_prompt=norm_prompt,
         )
     except OSError:
         # 缓存目录只读或受限时优雅降级，不丢弃已完成转写结果
@@ -1753,7 +1921,91 @@ def transcribe(
         snapped_segments=snapped_segments,
         word_gaps=word_gaps,
         sentence_summary=sentence_summary,
+        initial_prompt=norm_prompt,
     )
+
+
+# ---------------------------------------------------------------- 批量转写
+
+
+def _sanitize_out_stem(stem: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", str(stem))
+    cleaned = cleaned.strip().strip(".")
+    return cleaned or "audio"
+
+
+def _derive_batch_out_names(sources: Sequence[PathLike]) -> list[str]:
+    """为批量源文件派生 asr_<stem>.json，同名冲突追加稳定短哈希后缀。"""
+    bases: list[str] = []
+    for src in sources:
+        stem = _sanitize_out_stem(Path(src).stem)
+        bases.append(f"asr_{stem}")
+    counts: dict[str, int] = {}
+    for base in bases:
+        counts[base] = counts.get(base, 0) + 1
+
+    used: set[str] = set()
+    names: list[str] = []
+    for src, base in zip(sources, bases):
+        if counts[base] > 1:
+            digest = hashlib.sha1(_norm_source(src).encode("utf-8")).hexdigest()[:6]
+            candidate = f"{base}_{digest}.json"
+        else:
+            candidate = f"{base}.json"
+        if candidate in used:
+            index = 2
+            while True:
+                alt = f"{candidate[:-5]}_{index}.json"
+                if alt not in used:
+                    candidate = alt
+                    break
+                index += 1
+        used.add(candidate)
+        names.append(candidate)
+    return names
+
+
+def transcribe_batch(
+    sources: Sequence[PathLike],
+    out_dir: PathLike,
+    **transcribe_kwargs: Any,
+) -> dict[str, Any]:
+    """批量转写多个源文件，逐个写入 asr_<stem>.json，单条失败不中断其余文件。"""
+    target_dir = Path(out_dir).expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    source_list = [Path(src).expanduser() for src in sources]
+    out_names = _derive_batch_out_names(source_list)
+
+    items: list[dict[str, Any]] = []
+    succeeded = 0
+    failed = 0
+    for src, name in zip(source_list, out_names):
+        out_path = target_dir / name
+        entry: dict[str, Any] = {
+            "source": str(src),
+            "out_path": str(out_path),
+            "cached": False,
+            "segment_count": 0,
+            "error": None,
+        }
+        try:
+            result = transcribe(src, **transcribe_kwargs)
+            _common.write_json(out_path, result)
+            entry["cached"] = bool(result.get("cached", False))
+            entry["segment_count"] = len(result.get("segments") or [])
+            succeeded += 1
+        except Exception as exc:
+            entry["error"] = str(exc)
+            failed += 1
+        items.append(entry)
+
+    return {
+        "out_dir": str(target_dir),
+        "total": len(source_list),
+        "succeeded": succeeded,
+        "failed": failed,
+        "items": items,
+    }
 
 
 # ---------------------------------------------------------------- CLI
@@ -1771,7 +2023,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="本地离线语音转写（faster-whisper，cpu/int8，0 积分）",
     )
-    parser.add_argument("source", nargs="?", help="音频或视频文件路径（--warmup 时可省略）")
+    parser.add_argument(
+        "sources",
+        nargs="*",
+        help="音频或视频文件路径（支持多文件批量，--warmup 时可省略）",
+    )
     parser.add_argument(
         "--model",
         choices=("tiny", "base", "small"),
@@ -1816,6 +2072,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="将转写结果写入指定 JSON 文件路径（UTF-8 无 BOM，自动创建父目录）",
     )
+    parser.add_argument(
+        "--out-dir",
+        default=None,
+        help="批量输出目录：按源文件名自动派生 asr_<stem>.json（同名自动加防冲突后缀）",
+    )
+    parser.add_argument(
+        "--initial-prompt",
+        default=None,
+        help="专有词/术语提示（如人名、品牌名），透传给模型并纳入缓存键隔离",
+    )
     return parser
 
 
@@ -1825,16 +2091,30 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     try:
-        if args.warmup and not args.source:
+        sources = list(args.sources or [])
+        if args.warmup and not sources:
             warmup_model(args.model)
             print(f"模型 {args.model} 预热完成（faster-whisper, cpu/int8）。")
             return 0
 
-        if not args.source:
+        if not sources:
             parser.error("请提供音频/视频文件路径（或使用 --warmup 仅预热模型）")
 
-        result = transcribe(
-            args.source,
+        if args.out and args.out_dir:
+            parser.error("--out 与 --out-dir 互斥，请只保留其中一个")
+
+        batch_mode = bool(args.out_dir) or len(sources) > 1
+        if len(sources) > 1:
+            if args.out:
+                parser.error(
+                    "多文件批量转写不支持 --out，请改用 --out-dir 指定输出目录"
+                )
+            if not args.out_dir and not args.json:
+                parser.error(
+                    "多文件批量转写请使用 --out-dir 指定输出目录（例如 --out-dir out_asr）"
+                )
+
+        transcribe_kwargs = dict(
             model=args.model,
             language=args.lang,
             start=args.start,
@@ -1847,7 +2127,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             cache_dir=args.cache_dir,
             word_timestamps=args.word_timestamps,
             snap_silence=args.snap_silence,
+            initial_prompt=args.initial_prompt,
         )
+
+        if batch_mode:
+            out_dir = args.out_dir or "."
+            summary = transcribe_batch(sources, out_dir, **transcribe_kwargs)
+            if args.json:
+                print(json.dumps(summary, ensure_ascii=False, indent=2))
+            else:
+                print(
+                    f"批量转写完成：共 {summary['total']} 个，"
+                    f"成功 {summary['succeeded']} 个，失败 {summary['failed']} 个，"
+                    f"输出目录：{summary['out_dir']}"
+                )
+                for item in summary["items"]:
+                    if item["error"]:
+                        print(f"  [失败] {item['source']}：{item['error']}")
+                    else:
+                        cached_tag = "（缓存）" if item["cached"] else ""
+                        print(
+                            f"  [成功] {item['source']} -> {item['out_path']}"
+                            f"{cached_tag}"
+                        )
+            return 0 if summary["failed"] == 0 else 1
+
+        result = transcribe(sources[0], **transcribe_kwargs)
     except _common.BrainError as exc:
         print(f"错误：{exc}", file=sys.stderr)
         return 1

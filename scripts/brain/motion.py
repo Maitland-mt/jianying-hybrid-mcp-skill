@@ -23,12 +23,14 @@ import argparse
 import copy
 import fnmatch
 import hashlib
+import inspect
 import json
 import math
 import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -105,7 +107,8 @@ MOTION_CACHE_SCHEMA_VERSION = "v0.3.1"
 CACHE_DIR_ENV = "CAPCUT_MOTION_CACHE_DIR"
 DEFAULT_CACHE_DIRNAME = ".capcut-skill"
 DEFAULT_CACHE_SUBDIR = "motion_cache"
-DEFAULT_WORKERS = 3
+DEFAULT_WORKERS = 2
+STDERR_CAPTURE_LIMIT = 64 * 1024
 
 MOTION_MANIFEST_KEYS = (
     "stability",
@@ -160,6 +163,16 @@ OSCILLATING_SCORE_MULTIPLIER = 0.25
 OSCILLATING_SCORE_CAP = 25.0
 SEGMENT_JITTER_PENALTY_SCALE = 2.0
 
+# 平滑单向揭示摇镜防误杀（速度归一化减罚 + 稀疏/稠密交叉验证）
+SMOOTH_PAN_MIN_CONSISTENCY = 0.85
+SMOOTH_PAN_MAX_REVERSALS = 1
+SMOOTH_PAN_JITTER_ALLOWANCE_RATIO = 0.22
+SMOOTH_PAN_JITTER_ALLOWANCE_CAP = 1.2
+SMOOTH_PAN_FALSE_POSITIVE_JITTER_MAX = 1.8
+SMOOTH_PAN_MIN_SEGMENT_SEC = 1.0
+SMOOTH_PAN_MIN_TRAJECTORY_PX = 15.0
+SMOOTH_PAN_STABILITY_FLOOR = 80.0
+
 # 背光黑主体检测（仅作亮度可见性记录，不参与曝光/防抖判定）
 FOREGROUND_ROI_HEIGHT_RATIO = 0.35
 FOREGROUND_ROI_WIDTH_RATIO = 0.25
@@ -195,6 +208,7 @@ VIDEO_EXTENSIONS = {
 
 __all__ = [
     "MotionError",
+    "MotionTimeoutError",
     "DENSE_FPS",
     "DENSE_WIDTH",
     "SPARSE_FPS",
@@ -229,6 +243,19 @@ __all__ = [
 
 class MotionError(BrainError):
     """光流与画质信号分析失败。"""
+
+
+class MotionTimeoutError(MotionError):
+    """单文件解码超过超时预算被强制终止。"""
+
+    def __init__(self, source: PathLike, timeout_sec: float) -> None:
+        self.path = str(source)
+        try:
+            self.timeout_sec: Optional[float] = float(timeout_sec)
+        except (TypeError, ValueError):
+            self.timeout_sec = None
+        seconds = f"{self.timeout_sec:g}" if self.timeout_sec is not None else "?"
+        super().__init__(f"单文件解码超时（{seconds}s，文件 {self.path}）")
 
 
 # ---------------------------------------------------------------- 基础工具
@@ -478,6 +505,56 @@ def _read_exact(stream: Any, size: int) -> Optional[bytes]:
     return b"".join(chunks)
 
 
+def _resolve_file_timeout_sec(
+    duration: Any,
+    file_timeout_sec: Optional[float],
+) -> Optional[float]:
+    """解析单文件解码超时预算：显式正数直用、<=0 关闭、None 按片长动态上限。"""
+    if file_timeout_sec is not None:
+        try:
+            explicit = float(file_timeout_sec)
+        except (TypeError, ValueError):
+            explicit = None
+        if explicit is not None and math.isfinite(explicit):
+            if explicit <= 0:
+                return None
+            return explicit
+    try:
+        dur = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        dur = None
+    if dur is not None and math.isfinite(dur) and dur > 0:
+        return min(360.0, max(90.0, dur * 4.0 + 45.0))
+    return 180.0
+
+
+def _supports_timeout_kwarg(func: Any) -> bool:
+    """判断目标可调用对象是否接受 timeout_sec 关键字（兼容既有测试 monkeypatch mock）。"""
+    target = func
+    side_effect = getattr(func, "side_effect", None)
+    if callable(side_effect):
+        target = side_effect
+    try:
+        signature = inspect.signature(target)
+    except (TypeError, ValueError):
+        return True
+    params = signature.parameters
+    if "timeout_sec" in params:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _call_with_optional_timeout(
+    func: Any,
+    *args: Any,
+    timeout_sec: Optional[float] = None,
+    **kwargs: Any,
+) -> Any:
+    if timeout_sec is not None and _supports_timeout_kwarg(func):
+        return func(*args, timeout_sec=timeout_sec, **kwargs)
+    return func(*args, **kwargs)
+
+
 def iter_decoded_frames(
     media_path: PathLike,
     out_width: int,
@@ -485,8 +562,13 @@ def iter_decoded_frames(
     fps: float,
     *,
     ffmpeg: Optional[str] = None,
+    timeout_sec: Optional[float] = None,
 ) -> Iterator[Any]:
-    """用独立版 ffmpeg stdout 管道流式逐帧解码为 BGR24 帧（不整片入内存/不拷贝 %TEMP%）。"""
+    """用独立版 ffmpeg stdout 管道流式逐帧解码为 BGR24 帧（不整片入内存/不拷贝 %TEMP%）。
+
+    stderr 由守护线程并发持续排空（仅保留上限 64KB 摘要）避免双向管道死锁；
+    timeout_sec > 0 时由看门狗在超时后强杀子进程并抛出 MotionTimeoutError。
+    """
     _require_deps()
     source = Path(media_path)
     if not source.is_file():
@@ -527,21 +609,85 @@ def iter_decoded_frames(
         raise MotionError(f"启动 ffmpeg 解码失败：{exc}") from exc
 
     frame_bytes = width * height * 3
+    timeout_value: Optional[float] = None
+    if timeout_sec is not None:
+        try:
+            candidate = float(timeout_sec)
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate is not None and math.isfinite(candidate) and candidate > 0:
+            timeout_value = candidate
+
+    stderr_chunks: List[bytes] = []
+    stderr_size = 0
+    stderr_lock = threading.Lock()
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_size
+        stream = proc.stderr
+        if stream is None:
+            return
+        read_fn = getattr(stream, "read1", None) or stream.read
+        try:
+            while True:
+                chunk = read_fn(4096)
+                if not chunk:
+                    break
+                with stderr_lock:
+                    if stderr_size < STDERR_CAPTURE_LIMIT:
+                        remaining = STDERR_CAPTURE_LIMIT - stderr_size
+                        piece = chunk[:remaining]
+                        stderr_chunks.append(piece)
+                        stderr_size += len(piece)
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, name="motion-stderr-drain", daemon=True)
+    stderr_thread.start()
+
+    timed_out = threading.Event()
+    timer: Optional[threading.Timer] = None
+    if timeout_value is not None:
+        def _on_timeout() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+        timer = threading.Timer(timeout_value, _on_timeout)
+        timer.daemon = True
+        timer.start()
+
     stderr_text = ""
     try:
         while True:
-            buf = _read_exact(proc.stdout, frame_bytes)
+            if timed_out.is_set():
+                raise MotionTimeoutError(source, timeout_value or 0.0)
+            try:
+                buf = _read_exact(proc.stdout, frame_bytes)
+            except Exception as exc:
+                if timed_out.is_set():
+                    raise MotionTimeoutError(source, timeout_value or 0.0) from exc
+                raise MotionError(f"读取 ffmpeg 解码管道失败（文件 {source}）：{exc}") from exc
+            if timed_out.is_set():
+                raise MotionTimeoutError(source, timeout_value or 0.0)
             if buf is None:
                 break
             yield np.frombuffer(buf, dtype=np.uint8).reshape(height, width, 3).copy()
-        stderr_bytes = proc.stderr.read() if proc.stderr is not None else b""
-        stderr_text = decode_utf8(stderr_bytes)
+        if timed_out.is_set():
+            raise MotionTimeoutError(source, timeout_value or 0.0)
+        stderr_thread.join(timeout=2.0)
+        with stderr_lock:
+            stderr_text = decode_utf8(b"".join(stderr_chunks))
         returncode = proc.wait()
         if returncode != 0:
             raise MotionError(
                 f"ffmpeg 解码失败（退出码 {returncode}，文件 {source}）：{stderr_text.strip()[:500]}"
             )
     finally:
+        if timer is not None:
+            timer.cancel()
         if proc.poll() is None:
             try:
                 proc.kill()
@@ -551,6 +697,8 @@ def iter_decoded_frames(
                 proc.wait(timeout=5)
             except Exception:
                 pass
+        if stderr_thread.is_alive():
+            stderr_thread.join(timeout=2.0)
         for pipe in (proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
@@ -567,6 +715,7 @@ def sample_luma_frames(
     fps: float = LUMA_SAMPLE_FPS,
     width: int = LUMA_SAMPLE_WIDTH,
     height: Optional[int] = None,
+    timeout_sec: Optional[float] = None,
 ) -> List[Dict[str, float]]:
     """用 ffmpeg 管道低采样率读取单帧，计算全图灰度中位数 luma_samples。"""
     _require_deps()
@@ -586,8 +735,14 @@ def sample_luma_frames(
         )
     samples: List[Dict[str, float]] = []
     for index, raw in enumerate(
-        iter_decoded_frames(
-            source, target_width, int(target_height), float(fps), ffmpeg=ffmpeg
+        _call_with_optional_timeout(
+            iter_decoded_frames,
+            source,
+            target_width,
+            int(target_height),
+            float(fps),
+            ffmpeg=ffmpeg,
+            timeout_sec=timeout_sec,
         )
     ):
         frame = _as_bgr_frame(raw)
@@ -1091,6 +1246,8 @@ def summarize_dense(
             direction_consistency=float(segment.get("direction_consistency", 1.0)),
             jitter_score=float(segment.get("jitter_score", 0.0)),
             oscillating=segment.get("phase_type") == "oscillating",
+            phase_type=str(segment.get("phase_type", "")),
+            direction_reversals=int(segment.get("direction_reversals", 0)),
         )
     _assign_exposure_rank(segments)
     _assign_exposure_rank(highlight_segments)
@@ -1311,8 +1468,14 @@ def _motion_stability_score(
     direction_consistency: float = 1.0,
     jitter_score: float = 0.0,
     oscillating: bool = False,
+    phase_type: str = "",
+    direction_reversals: int = 0,
 ) -> float:
-    """按方向一致性与段级高频抖动残差综合输出 0-100 稳度（越高越稳）。"""
+    """按方向一致性与段级高频抖动残差综合输出 0-100 稳度（越高越稳）。
+
+    平滑单向 fast_pan（高方向一致性、低折返）按运动幅值做速度归一化减罚，
+    抵消缓起/缓停与近景视差带来的幅值残差；真实高频抖动或往返抽动仍重罚。
+    """
     try:
         motion = float(motion_magnitude)
     except (TypeError, ValueError):
@@ -1332,7 +1495,23 @@ def _motion_stability_score(
         jitter = 0.0
     if not math.isfinite(jitter) or jitter < 0:
         jitter = 0.0
-    jitter_factor = _clamp(1.0 - jitter / SEGMENT_JITTER_PENALTY_SCALE, 0.0, 1.0)
+    try:
+        reversals = int(direction_reversals)
+    except (TypeError, ValueError):
+        reversals = 0
+    effective_jitter = jitter
+    if (
+        not oscillating
+        and str(phase_type) == "fast_pan"
+        and consistency >= SMOOTH_PAN_MIN_CONSISTENCY
+        and reversals <= SMOOTH_PAN_MAX_REVERSALS
+    ):
+        allowance = min(
+            SMOOTH_PAN_JITTER_ALLOWANCE_CAP,
+            motion * SMOOTH_PAN_JITTER_ALLOWANCE_RATIO,
+        )
+        effective_jitter = max(0.0, jitter - allowance)
+    jitter_factor = _clamp(1.0 - effective_jitter / SEGMENT_JITTER_PENALTY_SCALE, 0.0, 1.0)
     score = 100.0 * consistency * jitter_factor
     if oscillating:
         score = min(score * OSCILLATING_SCORE_MULTIPLIER, OSCILLATING_SCORE_CAP)
@@ -1720,6 +1899,83 @@ def analyze_sparse_frames(
 # ---------------------------------------------------------------- 组合入口
 
 
+def _smooth_pan_cross_validation(result: Mapping[str, Any]) -> bool:
+    """稀疏 moderate_shake 是否可由稠密平滑单向摇镜 + 持续单向位移交叉验证排除。"""
+    if result.get("stability") != "moderate_shake" or not result.get("needs_stabilize"):
+        return False
+    reason = str(result.get("stability_reason") or "")
+    if reason in {"insufficient_features", "blur"}:
+        return False
+    try:
+        jitter = float(result.get("jitter_score"))
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(jitter) or jitter >= SMOOTH_PAN_FALSE_POSITIVE_JITTER_MAX:
+        return False
+    trajectory = result.get("trajectory_end")
+    try:
+        traj_x = float(trajectory[0])  # type: ignore[index]
+        traj_y = float(trajectory[1])  # type: ignore[index]
+    except Exception:
+        return False
+    if math.hypot(traj_x, traj_y) < SMOOTH_PAN_MIN_TRAJECTORY_PX:
+        return False
+    segments = result.get("virtual_segments") or []
+    if not isinstance(segments, Sequence):
+        return False
+    has_smooth_pan = False
+    weighted_consistency = 0.0
+    total_weight = 0.0
+    total_reversals = 0
+    for segment in segments:
+        if not isinstance(segment, Mapping):
+            continue
+        phase = str(segment.get("phase_type", ""))
+        if phase == "oscillating":
+            return False
+        try:
+            consistency = float(segment.get("direction_consistency", 0.0))
+            reversals = int(segment.get("direction_reversals", 0))
+            duration = float(segment.get("end_sec", 0.0)) - float(segment.get("start_sec", 0.0))
+            motion = float(segment.get("motion_magnitude", 0.0))
+        except (TypeError, ValueError):
+            continue
+        if (
+            phase in {"fast_pan", "slow_pan"}
+            and consistency >= SMOOTH_PAN_MIN_CONSISTENCY
+            and reversals <= SMOOTH_PAN_MAX_REVERSALS
+            and duration >= SMOOTH_PAN_MIN_SEGMENT_SEC
+        ):
+            has_smooth_pan = True
+        if phase != "static" and motion >= OSCILLATING_MIN_MOTION:
+            weight = max(motion, 1e-6) * max(duration, 1e-6)
+            weighted_consistency += consistency * weight
+            total_weight += weight
+            total_reversals += reversals
+    if not has_smooth_pan or total_weight <= 0:
+        return False
+    if (weighted_consistency / total_weight) < SMOOTH_PAN_MIN_CONSISTENCY:
+        return False
+    if total_reversals > SMOOTH_PAN_MAX_REVERSALS:
+        return False
+    return True
+
+
+def _maybe_relax_smooth_pan(result: Dict[str, Any]) -> None:
+    if not _smooth_pan_cross_validation(result):
+        return
+    result["stability"] = "stable"
+    result["needs_stabilize"] = False
+    result["stability_reason"] = "smooth_unidirectional_pan"
+    try:
+        current = float(result.get("stability_score") or 0.0)
+    except (TypeError, ValueError):
+        current = 0.0
+    result["stability_score"] = round(
+        _clamp(max(current, SMOOTH_PAN_STABILITY_FLOOR), 0.0, 100.0), 2
+    )
+
+
 def _combine_results(
     meta: Mapping[str, Any],
     dense: Mapping[str, Any],
@@ -1756,6 +2012,7 @@ def _combine_results(
     }
     result.update(dense)
     result.update(sparse)
+    _maybe_relax_smooth_pan(result)
     return result
 
 
@@ -1806,11 +2063,13 @@ def analyze_video(
     dense_fps: float = DENSE_FPS,
     sparse_fps: float = SPARSE_FPS,
     skip_long_sec: Optional[float] = None,
+    file_timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """分析单条视频：ffprobe 探测 + 两趟 ffmpeg 管道流式解码 + 纯 CPU 光流统计。
 
     skip_long_sec > 0 且探测时长超过该阈值时，跳过光流解码并返回
     skipped_long=True 与 skip_reason，避免超长采访/长片拖死目录批量扫描。
+    file_timeout_sec 控制单条视频总解码超时预算（默认按片长动态计算，<=0 关闭）。
     """
     _require_deps()
     source = Path(media_path)
@@ -1839,8 +2098,25 @@ def analyze_video(
     dense_height = _scaled_even_height(int(display_width), int(display_height), DENSE_WIDTH)
     sparse_height = _scaled_even_height(int(display_width), int(display_height), SPARSE_WIDTH)
 
-    dense_iter = iter_decoded_frames(
-        source, DENSE_WIDTH, dense_height, dense_fps, ffmpeg=ffmpeg
+    timeout_limit = _resolve_file_timeout_sec(duration, file_timeout_sec)
+    deadline = time.monotonic() + timeout_limit if timeout_limit is not None else None
+
+    def _remaining_timeout() -> Optional[float]:
+        if deadline is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise MotionTimeoutError(source, timeout_limit or 0.0)
+        return remaining
+
+    dense_iter = _call_with_optional_timeout(
+        iter_decoded_frames,
+        source,
+        DENSE_WIDTH,
+        dense_height,
+        dense_fps,
+        ffmpeg=ffmpeg,
+        timeout_sec=_remaining_timeout(),
     )
     dense = analyze_dense_frames(
         dense_iter,
@@ -1851,8 +2127,14 @@ def analyze_video(
     if duration is None and dense.get("frames_analyzed"):
         duration = float(dense["frames_analyzed"]) / float(dense_fps)
         meta["duration"] = duration
-    sparse_iter = iter_decoded_frames(
-        source, SPARSE_WIDTH, sparse_height, sparse_fps, ffmpeg=ffmpeg
+    sparse_iter = _call_with_optional_timeout(
+        iter_decoded_frames,
+        source,
+        SPARSE_WIDTH,
+        sparse_height,
+        sparse_fps,
+        ffmpeg=ffmpeg,
+        timeout_sec=_remaining_timeout(),
     )
     sparse = analyze_sparse_frames(sparse_iter, fps=sparse_fps, duration=duration)
     result = _combine_results(meta, dense, sparse, dense_fps, sparse_fps, path=source)
@@ -1860,13 +2142,15 @@ def analyze_video(
         int(display_width), int(display_height), LUMA_SAMPLE_WIDTH
     )
     try:
-        luma_samples = sample_luma_frames(
+        luma_samples = _call_with_optional_timeout(
+            sample_luma_frames,
             source,
             ffmpeg=ffmpeg,
             ffprobe=ffprobe,
             fps=LUMA_SAMPLE_FPS,
             width=LUMA_SAMPLE_WIDTH,
             height=luma_height,
+            timeout_sec=_remaining_timeout(),
         )
     except Exception:
         luma_samples = []
@@ -2226,6 +2510,7 @@ def analyze_dir(
     cache_dir: Optional[PathLike] = None,
     use_cache: bool = True,
     manifest_path: Optional[PathLike] = None,
+    file_timeout_sec: Optional[float] = None,
 ) -> Dict[str, Any]:
     """批量扫描目录内视频，并补充同场相邻镜相对 EV 跳差候选标记。
 
@@ -2247,6 +2532,12 @@ def analyze_dir(
         skip_long_value = 0.0
     if not math.isfinite(skip_long_value) or skip_long_value < 0:
         skip_long_value = 0.0
+    try:
+        file_timeout_value: Optional[float] = (
+            float(file_timeout_sec) if file_timeout_sec is not None else None
+        )
+    except (TypeError, ValueError):
+        file_timeout_value = None
     files = [
         path
         for path in root.rglob("*")
@@ -2263,7 +2554,12 @@ def analyze_dir(
         except Exception:
             return "."
 
-    def _process_file(file_path: Path, scene: str) -> Tuple[Dict[str, Any], bool]:
+    def _process_file(
+        file_path: Path,
+        scene: str,
+        *,
+        retry_mode: bool = False,
+    ) -> Tuple[Dict[str, Any], bool]:
         norm_path: Optional[str] = None
         size = 0
         mtime_ns = 0
@@ -2325,6 +2621,7 @@ def analyze_dir(
                 ffmpeg=ffmpeg,
                 ffprobe=ffprobe,
                 skip_long_sec=skip_long_value if skip_long_value > 0 else None,
+                file_timeout_sec=file_timeout_value,
             )
             result.setdefault("skipped_long", False)
             result.setdefault("skipped_excluded", False)
@@ -2335,14 +2632,27 @@ def analyze_dir(
                 )
             result["scene"] = scene
             return result, False
-        except Exception as exc:
+        except MotionTimeoutError as exc:
+            if not retry_mode:
+                raise
             record = _empty_result_record(file_path)
             record.update(
                 {
                     "scene": scene,
                     "error": f"{type(exc).__name__}: {exc}",
+                    "timed_out": True,
                 }
             )
+            return record, False
+        except Exception as exc:
+            record = _empty_result_record(file_path)
+            update: Dict[str, Any] = {
+                "scene": scene,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+            if retry_mode:
+                update["timed_out"] = True
+            record.update(update)
             return record, False
 
     results: List[Optional[Dict[str, Any]]] = [None] * len(files)
@@ -2363,10 +2673,16 @@ def analyze_dir(
     effective_workers = min(workers, max(1, len(pending)))
     cache_hit_count = 0
     cache_miss_count = 0
+    pending_retries: List[Tuple[int, Path, str]] = []
     if workers == 1 or len(pending) <= 1:
         workers_used = 1
         for index, file_path, scene in pending:
-            record, cache_hit = _process_file(file_path, scene)
+            try:
+                record, cache_hit = _process_file(file_path, scene)
+            except MotionTimeoutError:
+                cache_miss_count += 1
+                pending_retries.append((index, file_path, scene))
+                continue
             if cache_hit:
                 cache_hit_count += 1
             else:
@@ -2379,13 +2695,28 @@ def analyze_dir(
                 executor.submit(_process_file, file_path, scene)
                 for _, file_path, scene in pending
             ]
-            for (index, _file_path, _scene), future in zip(pending, futures):
-                record, cache_hit = future.result()
+            for (index, file_path, scene), future in zip(pending, futures):
+                try:
+                    record, cache_hit = future.result()
+                except MotionTimeoutError:
+                    cache_miss_count += 1
+                    pending_retries.append((index, file_path, scene))
+                    continue
                 if cache_hit:
                     cache_hit_count += 1
                 else:
                     cache_miss_count += 1
                 results[index] = record
+
+    timeout_retry_count = 0
+    timeout_failed_count = 0
+    if pending_retries:
+        timeout_retry_count = len(pending_retries)
+        for index, file_path, scene in pending_retries:
+            record, _ = _process_file(file_path, scene, retry_mode=True)
+            if record.get("timed_out"):
+                timeout_failed_count += 1
+            results[index] = record
 
     final_results: List[Dict[str, Any]] = [
         record if record is not None else _empty_result_record(files[i])
@@ -2414,6 +2745,8 @@ def analyze_dir(
         "cache_hit_count": cache_hit_count,
         "cache_miss_count": cache_miss_count,
         "workers_used": workers_used,
+        "timeout_retry_count": timeout_retry_count,
+        "timeout_failed_count": timeout_failed_count,
         "stability_counts": {
             "stable": sum(1 for r in final_results if r.get("stability") == "stable"),
             "moderate_shake": sum(1 for r in final_results if r.get("stability") == "moderate_shake"),
@@ -2432,6 +2765,7 @@ def analyze_dir(
         "exclude_patterns": list(exclude_patterns),
         "cache_enabled": cache_enabled,
         "workers": int(workers),
+        "file_timeout_sec": file_timeout_value,
         "manifest_updated": manifest_updated,
         "manifest_path": manifest_path_value,
         "videos": final_results,
@@ -2448,16 +2782,23 @@ def _build_parser() -> argparse.ArgumentParser:
         description="剪映 MCP 本地 0 积分光流与画质信号分析（纯 CPU，FFmpeg 管道流式解码）",
         epilog=(
             "用法示例：\n"
-            "  motion.py scan <video> [--json] [--out FILE]\n"
+            "  motion.py scan <video> [--file-timeout-sec SEC] [--json] [--out FILE]\n"
             "  motion.py scan-dir <dir> [--skip-long-sec 180] [--exclude A001.mp4,采访.mp4]"
-            " [--workers 3] [--cache-dir DIR] [--no-cache] [--manifest clip_manifest.json]"
-            " [--json] [--out FILE]"
+            " [--workers 2] [--file-timeout-sec SEC] [--cache-dir DIR] [--no-cache]"
+            " [--manifest clip_manifest.json] [--json] [--out FILE]"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     scan = subparsers.add_parser("scan", help="分析单条视频")
     scan.add_argument("video", help="视频文件路径")
+    scan.add_argument(
+        "--file-timeout-sec",
+        type=float,
+        default=None,
+        dest="file_timeout_sec",
+        help="单文件解码超时秒数（默认按片长动态计算上限，传 0 关闭超时保护）",
+    )
     scan.add_argument("--json", action="store_true", dest="as_json", help="以 JSON 输出到标准输出")
     scan.add_argument("--out", default=None, help="结果 JSON 输出文件（UTF-8 无 BOM）")
     scan_dir = subparsers.add_parser("scan-dir", help="批量分析目录内视频")
@@ -2484,6 +2825,13 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=DEFAULT_WORKERS,
         help=f"保守并行分析线程数（默认 {DEFAULT_WORKERS}，传 1 退回单线程顺序模式）",
+    )
+    scan_dir.add_argument(
+        "--file-timeout-sec",
+        type=float,
+        default=None,
+        dest="file_timeout_sec",
+        help="单文件解码超时秒数（默认按片长动态计算上限，传 0 关闭超时保护）",
     )
     scan_dir.add_argument(
         "--cache-dir",
@@ -2569,7 +2917,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "scan":
-            result = analyze_video(args.video)
+            result = analyze_video(args.video, file_timeout_sec=args.file_timeout_sec)
         else:
             result = analyze_dir(
                 args.directory,
@@ -2579,6 +2927,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 cache_dir=args.cache_dir,
                 use_cache=not args.no_cache,
                 manifest_path=args.manifest,
+                file_timeout_sec=args.file_timeout_sec,
             )
     except MotionError as exc:
         print(f"错误：{exc}", file=sys.stderr, flush=True)

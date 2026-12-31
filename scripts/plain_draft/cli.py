@@ -29,6 +29,11 @@ try:
         write_json,
     )
     from .plan import (
+        ALLOWED_EXPORT_RANGE_KEYS,
+        ALLOWED_SEGMENT_KEYS,
+        ALLOWED_SUBTITLE_KEYS,
+        DEFAULT_SUBTITLE_TRANSFORM_Y,
+        SCHEMA_VERSION,
         PlanValidationError,
         extract_motion_records,
         find_motion_record,
@@ -36,7 +41,10 @@ try:
         resolve_report_documents,
         validate_edit_plan,
     )
-    from .engine import build_and_write_draft
+    from .engine import (
+        _is_segment_in_visible_export_zone,
+        build_and_write_draft,
+    )
     from .register import register_draft_to_index
     from .snap import snap_and_write_plan
 except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
@@ -50,6 +58,11 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
         write_json,
     )
     from plain_draft.plan import (  # type: ignore
+        ALLOWED_EXPORT_RANGE_KEYS,
+        ALLOWED_SEGMENT_KEYS,
+        ALLOWED_SUBTITLE_KEYS,
+        DEFAULT_SUBTITLE_TRANSFORM_Y,
+        SCHEMA_VERSION,
         PlanValidationError,
         extract_motion_records,
         find_motion_record,
@@ -57,7 +70,10 @@ except ImportError:  # 兼容直接运行 python scripts/plain_draft/cli.py
         resolve_report_documents,
         validate_edit_plan,
     )
-    from plain_draft.engine import build_and_write_draft  # type: ignore
+    from plain_draft.engine import (  # type: ignore
+        _is_segment_in_visible_export_zone,
+        build_and_write_draft,
+    )
     from plain_draft.register import register_draft_to_index  # type: ignore
     from plain_draft.snap import snap_and_write_plan  # type: ignore
 
@@ -158,6 +174,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_parser.add_argument(
         "--json", action="store_true", help="以 UTF-8 JSON 输出生成结果"
+    )
+
+    schema_parser = subparsers.add_parser(
+        "schema",
+        help="只读输出 edit_plan.json 字段速查卡（不写任何文件）",
+        description="只读输出 edit_plan.json 字段白名单、易错键纠偏、互斥约定与最小合法示例。",
+    )
+    schema_parser.add_argument(
+        "--json", action="store_true", help="以 UTF-8 JSON 输出字段速查结构"
     )
 
     inspect_parser = subparsers.add_parser(
@@ -388,6 +413,7 @@ def _collect_backlit_refinements(
     tracks = plan_doc.get("video_tracks")
     if not isinstance(tracks, list):
         return pending
+    export_range = plan_doc.get("export_range")
     for track_index, track in enumerate(tracks):
         if not isinstance(track, dict):
             continue
@@ -402,11 +428,8 @@ def _collect_backlit_refinements(
         for seg_index, seg in enumerate(segments):
             if not isinstance(seg, dict):
                 continue
-            role = seg.get("role")
-            if isinstance(role, str):
-                role_key = role.strip().lower().replace(" ", "_")
-                if role_key in _BACKUP_ROLE_KEYS:
-                    continue
+            if not _is_segment_in_visible_export_zone(track, seg, export_range):
+                continue
             raw_path = seg.get("path")
             motion_hit = False
             if records:
@@ -788,6 +811,119 @@ def _cmd_build(args: argparse.Namespace) -> int:
     return 0
 
 
+def _build_schema_payload() -> dict[str, Any]:
+    minimal_example: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "draft_name": "示例草稿",
+        "canvas": {"width": 1080, "height": 1920},
+        "fps": 60,
+        "video_tracks": [
+            {
+                "name": "main",
+                "segments": [
+                    {
+                        "path": "素材/采访.mp4",
+                        "source_start_sec": 0,
+                        "source_duration_sec": 5,
+                        "target_start_sec": 0,
+                    }
+                ],
+            }
+        ],
+        "subtitles": [
+            {
+                "text": "示例字幕",
+                "target_start_sec": 0,
+                "target_duration_sec": 2,
+                "font_size": 10.0,
+                "transform_y": -0.55,
+            }
+        ],
+        "export_range": {"start_sec": 0, "duration_sec": 5},
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "top_level_fields": [
+            "schema_version",
+            "draft_name",
+            "canvas",
+            "fps",
+            "video_tracks",
+            "subtitles",
+            "subtitles_visible",
+            "export_range",
+            "refinements",
+            "motion_report",
+            "loudness_report",
+            "asr_report",
+        ],
+        "segment_allowed_keys": sorted(ALLOWED_SEGMENT_KEYS),
+        "segment_key_corrections": {
+            "volume_gain": "volume_db（禁用 gain_db / audio_gain_db）",
+            "landscape_fill": "auto_landscape_fill",
+        },
+        "export_range_keys": sorted(ALLOWED_EXPORT_RANGE_KEYS),
+        "export_range_rule": {
+            "mutually_exclusive": True,
+            "start": ["start_sec", "start_us"],
+            "choose_one_of": [
+                ["duration_sec", "duration_us"],
+                ["end_sec", "end_us"],
+            ],
+            "text": (
+                "start_sec/start_us 搭配 duration_sec/duration_us 或 "
+                "end_sec/end_us（严格二选一互斥，不可同传）"
+            ),
+        },
+        "track_and_backup_conventions": [
+            "video_tracks[0] 为 V1 主轨，V2+ 为覆盖 B-roll（通常 mute: true）",
+            "同镜头隐藏备胎标 visible: false",
+            '主出点右侧备选池放独立轨 role: "backup_pool"（绝不混入 V1）',
+        ],
+        "subtitle_allowed_keys": sorted(ALLOWED_SUBTITLE_KEYS),
+        "subtitle_defaults": {
+            "landscape_16_9": {"font_size": 6.0, "transform_y": -0.78},
+            "portrait_9_16": {"font_size": 10.0, "transform_y": -0.55},
+            "default_transform_y": DEFAULT_SUBTITLE_TRANSFORM_Y,
+            "single_line_hint": "短新闻单行 <= 12–13 字去逗号",
+        },
+        "minimal_example": minimal_example,
+    }
+
+
+def _cmd_schema(args: argparse.Namespace) -> int:
+    payload = _build_schema_payload()
+    if args.json:
+        output: dict[str, Any] = {"ok": True}
+        output.update(payload)
+        _print_json(output)
+        return 0
+    print("edit_plan.json 速查卡（schema_version={}）".format(payload["schema_version"]))
+    print("1. 顶层关键字段：")
+    print("   " + "、".join(payload["top_level_fields"]))
+    print("2. 视频片段字段白名单：")
+    print("   " + "、".join(payload["segment_allowed_keys"]))
+    print(
+        "   易错键纠偏：音量增益用 volume_db（禁用 gain_db / audio_gain_db）；"
+        "横转竖铺满用 auto_landscape_fill"
+    )
+    print("3. export_range 互斥写法：")
+    print("   " + payload["export_range_rule"]["text"])
+    print("4. 轨道与备选角色约定：")
+    for line in payload["track_and_backup_conventions"]:
+        print("   - " + line)
+    print("5. 字幕字段白名单：")
+    print("   " + "、".join(payload["subtitle_allowed_keys"]))
+    print(
+        "   横屏（16:9）font_size: 6.0 / transform_y: -0.78；"
+        "竖屏（9:16）font_size: 10.0 / transform_y: -0.55"
+        "（短新闻单行 <= 12–13 字去逗号）"
+    )
+    print("6. 最小合法 edit_plan.json 示例：")
+    print(json.dumps(payload["minimal_example"], ensure_ascii=False, indent=2))
+    return 0
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     try:
         state = inspect_draft_state(args.draft_path)
@@ -1037,6 +1173,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return _cmd_validate(args)
     if args.command == "build":
         return _cmd_build(args)
+    if args.command == "schema":
+        return _cmd_schema(args)
     if args.command == "inspect":
         return _cmd_inspect(args)
     if args.command == "register":

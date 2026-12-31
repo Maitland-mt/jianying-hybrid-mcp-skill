@@ -126,8 +126,7 @@ class TestSkillDocs(unittest.TestCase):
             "强停顿红线",
             "前台极简化",
             "【开工卡】",
-            "【确认卡 ①：先定口播/文案骨架】",
-            "【确认卡 ②：再定画面与收尾】",
+            "【综合确认卡：一次确认口播与画面】",
             "黄色上衣阿姨（村民）",
             "STOP_IF_UNCONFIRMED",
             "export_range",
@@ -221,7 +220,7 @@ class TestSkillDocs(unittest.TestCase):
                 f"SKILL.md 引擎 2 示例引用了不存在的符号：{sym}",
             )
 
-    def test_v0_3_1_docs_and_version_contracts(self) -> None:
+    def test_v0_3_2_docs_and_version_contracts(self) -> None:
         import json
 
         from scripts import brain, build_bundle, mcp_adapter
@@ -230,7 +229,7 @@ class TestSkillDocs(unittest.TestCase):
         skill_lines = skill_text.splitlines()
         self.assertLessEqual(len(skill_lines), 200, "SKILL.md 应保持 ≤200 行")
         for phrase in (
-            "0.3.1",
+            "0.3.2",
             "cli.py snap",
             "--fill-backup",
             "handoff_map.json",
@@ -238,7 +237,7 @@ class TestSkillDocs(unittest.TestCase):
             "append-broll",
             "严禁将 `cli.py validate` 与 `cli.py build` 串成同一条复合命令",
         ):
-            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 v0.3.1 关键内容：{phrase!r}")
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 v0.3.2 关键内容：{phrase!r}")
         for line in skill_lines:
             if "cli.py validate" in line and "cli.py build" in line:
                 self.assertNotIn("&&", line, "SKILL.md 不应将 validate 与 build 串成复合命令")
@@ -253,9 +252,9 @@ class TestSkillDocs(unittest.TestCase):
 
         pkg = json.loads((REPO_ROOT / "package.json").read_text(encoding="utf-8"))
         lock = json.loads((REPO_ROOT / "package-lock.json").read_text(encoding="utf-8"))
-        self.assertEqual(pkg["version"], "0.3.1")
-        self.assertEqual(lock["version"], "0.3.1")
-        self.assertEqual(lock["packages"][""]["version"], "0.3.1")
+        self.assertEqual(pkg["version"], "0.3.2")
+        self.assertEqual(lock["version"], "0.3.2")
+        self.assertEqual(lock["packages"][""]["version"], "0.3.2")
         self.assertEqual(pkg["dependencies"]["@capcut/jianying-mcp"], "0.8.118")
         self.assertEqual(lock["packages"][""]["dependencies"]["@capcut/jianying-mcp"], "0.8.118")
         locked = lock["packages"]["node_modules/@capcut/jianying-mcp"]
@@ -270,10 +269,10 @@ class TestSkillDocs(unittest.TestCase):
         )
 
         frontmatter = skill_text.split("---", 2)[1]
-        self.assertIn("version: 0.3.1", frontmatter)
-        self.assertIn('version: "0.3.1"', frontmatter)
-        self.assertEqual(build_bundle.PROJECT_VERSION, "0.3.1")
-        self.assertEqual(brain.__version__, "0.3.1")
+        self.assertIn("version: 0.3.2", frontmatter)
+        self.assertIn('version: "0.3.2"', frontmatter)
+        self.assertEqual(build_bundle.PROJECT_VERSION, "0.3.2")
+        self.assertEqual(brain.__version__, "0.3.2")
         for sym in (
             "STABILIZE_DISABLED_MESSAGE",
             "ALLOWED_IN_PLACE_EDIT_OPS",
@@ -290,7 +289,7 @@ class TestSkillDocs(unittest.TestCase):
 
         for doc_name in ("README.md", "CHANGELOG.md"):
             doc_text = (REPO_ROOT / doc_name).read_text(encoding="utf-8")
-            self.assertIn("0.3.1", doc_text, f"{doc_name} 缺少 0.3.1 版本说明")
+            self.assertIn("0.3.2", doc_text, f"{doc_name} 缺少 0.3.2 版本说明")
             for private_ref in (
                 "TASKS.md",
                 "AGENTS.md",
@@ -299,6 +298,28 @@ class TestSkillDocs(unittest.TestCase):
                 "docs/",
             ):
                 self.assertNotIn(private_ref, doc_text, f"{doc_name} 不应出现私有开发文件引用：{private_ref!r}")
+
+        changelog_text = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        self.assertIn("## [0.3.2]", changelog_text, "CHANGELOG.md 缺少置顶 [0.3.2] 小节")
+        section = changelog_text.split("## [0.3.2]", 1)[1].split("\n## [", 1)[0]
+        layer1 = section.split("### 主要变更与解决的问题", 1)[1].split("### 技术实现变化", 1)[0]
+        for forbidden in (
+            "--workers",
+            "--out-dir",
+            "--fill-backup",
+            "motion.py",
+            "handoff_map.json",
+            "edit_plan.json",
+            "漏斗",
+            "建账",
+            "灌装",
+            "刀口",
+        ):
+            self.assertNotIn(
+                forbidden,
+                layer1,
+                f"CHANGELOG.md [0.3.2] 第一层不应出现技术参数/内部文件名/内部黑话：{forbidden!r}",
+            )
 
     def test_director_ironclad_clauses_match_policy_verbatim(self) -> None:
         text = SKILL_MD.read_text(encoding="utf-8")
@@ -422,7 +443,7 @@ class TestSkillDocs(unittest.TestCase):
             self.assertIn("严禁未经用户同意自动调用 `cli.py register`", doc_text, f"{doc_name} 缺少禁自动登记红线")
 
         for phrase in (
-            "严禁在确认卡 ① 前提前跑 `validate`",
+            "确认卡前严禁提前跑 `validate`",
             "STOP_IF_UNCONFIRMED",
             "严禁顺手追加响度或重渲染自检循环",
         ):
@@ -460,17 +481,24 @@ class TestSkillDocs(unittest.TestCase):
             self.assertIn(phrase, mandatory_step_line, f"必做前置步缺少关键内容：{phrase!r}")
 
         self.assertIn(
-            "[一步直接出完整稿（仅跳过卡②，仍保留备选）]",
+            "【综合确认卡：一次确认口播与画面】",
             skill_text,
-            "确认卡 ① 第 3 项应注明仅跳过卡②且仍保留备选",
+            "应使用唯一综合确认卡一次性确认口播与画面",
         )
-        self.assertNotIn("[一步直接出完整稿] /", skill_text, "不应残留旧的一步出稿措辞")
+        for phrase in (
+            "改完先再给我看一眼",
+            "先只建口播草稿（独立建画面稿可能消耗积分）",
+        ):
+            self.assertIn(phrase, skill_text, f"综合确认卡缺少轻量化可选口令：{phrase!r}")
+        self.assertNotIn("确认卡 ①", skill_text, "不应残留旧双卡文案「确认卡 ①」")
+        self.assertNotIn("确认卡 ②", skill_text, "不应残留旧双卡文案「确认卡 ②」")
+        self.assertNotIn("一步直接出完整稿", skill_text, "不应残留旧的一步出稿措辞")
 
         asr_line = next((line for line in skill_lines if "scripts/brain/asr.py" in line), None)
         self.assertIsNotNone(asr_line, "SKILL.md 缺少 asr.py 命令示例")
         assert asr_line is not None
-        self.assertIn("--out", asr_line, "asr.py 命令行应注明可选 --out <path>")
-        self.assertIn("stdout", asr_line, "asr.py 命令行应注明默认输出 stdout")
+        for phrase in ("--out", "stdout", "--out-dir", "--initial-prompt"):
+            self.assertIn(phrase, asr_line, f"asr.py 命令行应包含：{phrase!r}")
 
 
     def test_v0_2_p5_final_polish_rules(self) -> None:
@@ -505,6 +533,56 @@ class TestSkillDocs(unittest.TestCase):
             "同画幅",
         ):
             self.assertIn(phrase, rules_text, f"EDITING_RULES.md 缺少关键规范：{phrase!r}")
+
+    def test_v0_3_2_soft_layer_contracts(self) -> None:
+        skill_text = SKILL_MD.read_text(encoding="utf-8")
+        rules_text = EDITING_RULES_MD.read_text(encoding="utf-8")
+        short_news_text = SHORT_NEWS_PRESET_MD.read_text(encoding="utf-8")
+
+        self.assertLessEqual(len(skill_text.splitlines()), 200, "SKILL.md 必须 <= 200 行")
+        self.assertLessEqual(len(rules_text.splitlines()), 65, "EDITING_RULES.md 必须 <= 65 行")
+        self.assertLessEqual(len(short_news_text.splitlines()), 50, "short_news.md 必须 <= 50 行")
+
+        # 1. 综合确认卡 + 引擎 2 结构化交付引导
+        for phrase in (
+            "【综合确认卡：一次确认口播与画面】",
+            "正片可见时间线内",
+            "正片无明显曝光异常",
+            "已生成续剪定位图（`handoff_map.json`）",
+            "走引擎 2 会消耗剪映积分",
+            "画面防抖因平台限制需在剪映内手动开启",
+        ):
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 v0.3.2 确认卡/交付条款：{phrase!r}")
+
+        # 2. ASR 方案 1 + cli.py schema + 看图预算聚焦
+        for phrase in (
+            "--model small",
+            "--out-dir",
+            "--initial-prompt",
+            "--language yue",
+            "cli.py schema",
+            "plan.py/snap.py",
+            "严禁盲抽几十张全池单条接触表",
+            "camera_device_class",
+            "--workers 2",
+            "--file-timeout-sec",
+            "backup_pool",
+        ):
+            self.assertIn(phrase, skill_text, f"SKILL.md 缺少 v0.3.2 工具策略条款：{phrase!r}")
+
+        # 3. 4 条跨题材零过拟合软层纠偏（EDITING_RULES.md & short_news.md）
+        for doc_name, doc_text in (("EDITING_RULES.md", rules_text), ("short_news.md", short_news_text)):
+            for phrase in (
+                "主体 A → 主体 B",
+                "unused_shaky",
+                "实际截取秒数",
+                "camera_device_class",
+                "djmd",
+                "地面仰拍禁标“航拍”",
+                "闪脸",
+                "--language yue",
+            ):
+                self.assertIn(phrase, doc_text, f"{doc_name} 缺少 v0.3.2 软层纠偏：{phrase!r}")
 
 
 if __name__ == "__main__":

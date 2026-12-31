@@ -1740,5 +1740,95 @@ class TestHandoffMap(_MediaFixtureMixin, unittest.TestCase):
             self.assertTrue((result.output_dir / filename).is_file())
 
 
+class TestPendingRefinementsVisibleExportZone(_MediaFixtureMixin, unittest.TestCase):
+    """pending_refinements / handoff_map 仅统计正片可见导出选区内片段。"""
+
+    def setUp(self) -> None:
+        self.setup_fixture()
+        self.add_media(
+            "clip.mp4",
+            duration_us=5_000_000,
+            width=1080,
+            height=1920,
+            has_audio=True,
+        )
+
+    def _plan(self) -> dict[str, object]:
+        plan = make_plan(
+            tracks=[
+                {
+                    "name": "main",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4", 0, 1_000_000, 0,
+                            name="正片主镜", needs_stabilize=True,
+                        ),
+                        make_segment(
+                            "clip.mp4", 0, 1_000_000, 1_000_000,
+                            name="同轨隐藏备胎", visible=False, needs_stabilize=True,
+                        ),
+                        make_segment(
+                            "clip.mp4", 0, 1_000_000, 2_000_000,
+                            name="右侧备选池", needs_stabilize=True,
+                        ),
+                    ],
+                },
+                {
+                    "name": "hidden_overlay",
+                    "visible": False,
+                    "segments": [
+                        make_segment(
+                            "clip.mp4", 0, 1_000_000, 0,
+                            name="隐藏轨备胎", needs_stabilize=True,
+                        )
+                    ],
+                },
+                {
+                    "name": "backup_pool",
+                    "role": "backup_pool",
+                    "segments": [
+                        make_segment(
+                            "clip.mp4", 0, 1_000_000, 0,
+                            name="备选池轨片段", needs_stabilize=True,
+                        )
+                    ],
+                },
+            ],
+            draft_name="可见导出选区过滤",
+            canvas=(1080, 1920),
+            fps=60,
+        )
+        plan["export_range"] = {"start_sec": 0, "duration_sec": 2}
+        return plan
+
+    def test_pending_refinements_and_handoff_exclude_hidden_and_backup(self) -> None:
+        normalized, media_info = pm.validate_or_raise(
+            self._plan(), media_prober=self.prober, base_dir=self.tmp
+        )
+        self.assertEqual(
+            normalized["video_tracks"][2].get("role"), "backup_pool"
+        )
+
+        pending = engine.collect_pending_refinements(normalized)
+        self.assertEqual(len(pending), 1)
+        self.assertEqual(pending[0]["track"], "main")
+        self.assertEqual(pending[0]["segment_index"], 0)
+        self.assertEqual(pending[0]["name"], "正片主镜")
+
+        draft_content, _draft_id = engine.build_draft_content(
+            normalized, media_info, "可见导出选区过滤草稿"
+        )
+        handoff = engine.build_handoff_map(
+            draft_content, normalized, self.tmp
+        )
+        self.assertEqual(handoff["pending_refinements"], pending)
+        # 交接地图仍完整保留全部轨道与备选标记
+        self.assertEqual(len(handoff["video_tracks"]), 3)
+        self.assertEqual(len(handoff["backup_segments"]), 1)
+
+        result, _, _ = self.build_draft(self._plan(), out_name="visible_zone_out")
+        self.assertEqual(result.pending_refinements, pending)
+
+
 if __name__ == "__main__":
     unittest.main()

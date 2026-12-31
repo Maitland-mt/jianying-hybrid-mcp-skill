@@ -25,7 +25,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 PROJECT_NAME = "jianying-hybrid-mcp-skill"
-PROJECT_VERSION = "0.3.1"
+PROJECT_VERSION = "0.3.2"
 DEFAULT_BUNDLE_FILENAME = f"{PROJECT_NAME}-v{PROJECT_VERSION}-bundle.zip"
 
 
